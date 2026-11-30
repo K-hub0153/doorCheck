@@ -14,6 +14,7 @@ from ..domain.policies import validate_plan
 from ..infrastructure.repository import StorageUnavailable, RunOwned
 from ..infrastructure.local_logs import LocalLogs
 from ..infrastructure.log_summary import CLOUD_INTERVAL_S, cloud_status, state_signature
+from ..infrastructure.accounts import DeviceOccupied, require_access, run_account, validate_account
 
 
 class RunService:
@@ -29,6 +30,7 @@ class RunService:
         self._lock = threading.Lock()
         self._recovery_lock = threading.Lock()
         self.active = {}
+        self.run_accounts = {}
         self.power_confirmed_batches = set()
         self.detaching = threading.Event()
 
@@ -39,12 +41,13 @@ class RunService:
             # UI 可以从 DB 重读，持久化绝不依赖界面消费速度。
             pass
 
-    def start(self, devices, plan):
+    def start(self, devices, plan, account=None):
         with self._recovery_lock:
-            return self._start(devices, plan)
+            return self._start(devices, plan, validate_account(account))
 
-    def _start(self, devices, plan):
+    def _start(self, devices, plan, account):
         plan = deepcopy(validate_plan(plan))
+        plan.pop('_access', None)
         plan.pop('max_parallel_devices', None)
         unverified = [device['ip'] for device in devices
                       if device.get('identity_source') in ('hostname', 'unverified')]
@@ -59,31 +62,37 @@ class RunService:
             raise ValueError('工具正在退出，不能开始新运行')
         with self._lock:
             busy = {s['device']['sn'] for s in self.active.values()}
+            busy_addresses = {s['device']['ip'] for s in self.active.values()}
         unfinished = {row['sn'] for row in self.repository.runs(unfinished=True)
                       if row['state'] not in ('FINISHED', 'BLOCKED')}
         if any(device['sn'] in busy | unfinished for device in devices):
             raise ValueError('所选设备仍在运行、等待重连或收尾补采，请结束原运行后再测试')
+        if any(device['ip'] in busy_addresses for device in devices):
+            raise ValueError('所选连接地址已被活动运行占用，请核对设备 SN 和地址')
         # 本批勾选多少台就同时执行多少台，不再通过计划字段限制或排队。
-        previous_pool = self.pool
-        self.pool = ThreadPoolExecutor(max_workers=len(devices), thread_name_prefix='master-aging')
-        previous_pool.shutdown(wait=False)
         batch_id = new_id()
         gate = threading.Semaphore(len(devices))
         entries = []
         for device in devices:
             snapshot = deepcopy(plan)
+            if account is not None:
+                snapshot['_access'] = {'account': account, 'mode': 'quality'}
             snapshot['software_version'] = '1.0.0'
             snapshot['config_hash'] = digest(plan)
             entries.append((new_id(), device, snapshot))
         # 数据库中整批提交成功后才允许部署设备。
         self.repository.create_batch(batch_id, entries)
-        for run_id, device, snapshot in entries:
-            state = self._register(run_id, device, batch_id,
-                                   {'state': 'PREFLIGHT', 'items': {}, 'result': None})
-            self.pool.submit(self._run, run_id, device, snapshot, state, gate, False)
+        batch_pool = ThreadPoolExecutor(max_workers=len(devices), thread_name_prefix='aging-' + batch_id[:8])
+        try:
+            for run_id, device, snapshot in entries:
+                state = self._register(run_id, device, batch_id,
+                                       {'state': 'PREFLIGHT', 'items': {}, 'result': None}, account)
+                batch_pool.submit(self._run, run_id, device, snapshot, state, gate, False)
+        finally:
+            batch_pool.shutdown(wait=False)
         return [entry[0] for entry in entries]
 
-    def _register(self, run_id, device, batch_id, initial_status=None):
+    def _register(self, run_id, device, batch_id, initial_status=None, account=None):
         with self._lock:
             if run_id in self.active:
                 raise ValueError('该运行正在连接或执行')
@@ -97,28 +106,49 @@ class RunService:
             if (initial_status or {}).get('stop_pending'):
                 state['stop'].set()
             self.active[run_id] = state
+            self.run_accounts[run_id] = account
             return state
 
-    def recover_device(self, device):
+    def visible(self, run_id, account=None):
+        with self._lock:
+            return account is None or (run_id in self.run_accounts and self.run_accounts[run_id] == account)
+
+    def batch_for_run(self, run_id):
+        with self._lock:
+            return self.active.get(run_id, {}).get('batch_id')
+
+    def session_controls(self, account=None):
+        with self._lock:
+            return [(run_id, deepcopy(value['device']), deepcopy(value['status']))
+                    for run_id, value in self.active.items()
+                    if account is None or self.run_accounts.get(run_id) == account]
+
+    def recover_device(self, device, account=None):
         """扫描或手动添加后，仅接回该 SN 的原任务，不创建新批次。"""
         if device.get('identity_source') in ('hostname', 'unverified'):
             return None
         row = self.repository.unfinished_for_sn(device['sn'])
         if row:
-            self.resume(row['run_id'], device=device)
+            if account is not None and run_account(row) != account:
+                if row['state'] in ('FINISHED', 'BLOCKED'):
+                    return None
+                raise DeviceOccupied('设备已被其他账号的任务占用，不能恢复或停止；请待原任务结束')
+            require_access(row, account)
+            self.resume(row['run_id'], device=device, account=account)
         return row
 
-    def resume(self, run_id, ip=None, device=None, stop=False):
+    def resume(self, run_id, ip=None, device=None, stop=False, account=None):
         # 同一次发现、历史恢复、停止按钮可能同时触发；每个运行只注册一个工作线程。
         with self._recovery_lock:
-            return self._resume(run_id, ip, device, stop)
+            return self._resume(run_id, ip, device, stop, account)
 
-    def _resume(self, run_id, ip, device, stop):
+    def _resume(self, run_id, ip, device, stop, account):
         if self.detaching.is_set():
             raise ValueError('工具正在退出，不能恢复运行')
         row = self.repository.get(run_id)
         if not row or row['sync_complete']:
             raise ValueError('运行已结束或不存在')
+        require_access(row, account)
         if device is not None:
             device = deepcopy(device)
             if device['sn'] != row['sn']:
@@ -142,21 +172,25 @@ class RunService:
                 control['wake'].set()
                 return row
         plan = json.loads(row['snapshot'])
-        state = self._register(run_id, device, row['batch_id'], json.loads(row['status']))
+        state = self._register(run_id, device, row['batch_id'], json.loads(row['status']), run_account(row))
         if stop:
             state['stop'].set()
         self.pool.submit(self._run, run_id, device, plan, state, threading.Semaphore(1), True)
         return row
 
-    def stop(self, run_id):
+    def stop(self, run_id, account=None):
         with self._lock:
+            if account is not None and self.run_accounts.get(run_id) != account:
+                raise ValueError('不能操作其他账号的运行')
             if run_id in self.active:
                 self.active[run_id]['stop'].set()
                 self.active[run_id]['wake'].set()
 
-    def confirm_batch(self, run_id):
+    def confirm_batch(self, run_id, account=None):
         """人工确认作用于整批；尚在部署的设备待首次等待电源时自动提交。"""
         with self._lock:
+            if account is not None and self.run_accounts.get(run_id) != account:
+                raise ValueError('不能操作其他账号的运行')
             if run_id not in self.active:
                 return []
             batch_id = self.active[run_id]['batch_id']
@@ -566,20 +600,22 @@ class RunService:
             control['future_done'].set()
             self.notify(run_id, last_status)
 
-    def shutdown(self, detach=False):
+    def shutdown(self, detach=False, account=None):
         if detach:
             self.detaching.set()
         with self._lock:
-            for control in self.active.values():
+            for run_id, control in self.active.items():
+                if account is not None and self.run_accounts.get(run_id) != account:
+                    continue
                 if not detach:
                     control['stop'].set()
                 control['wake'].set()
         if detach and not self.busy():
             self.pool.shutdown(wait=False)
 
-    def busy(self):
+    def busy(self, account=None):
         with self._lock:
-            return bool(self.active)
+            return any(account is None or self.run_accounts.get(run_id) == account for run_id in self.active)
 
     def device_busy(self, sn):
         with self._lock:

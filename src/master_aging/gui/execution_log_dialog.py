@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QTabWidge
 
 from ..domain.execution_log import format_record
 from ..infrastructure.local_logs import LocalLogs
+from ..infrastructure.accounts import run_account
 from .log_view import LogView
 
 
@@ -65,6 +66,9 @@ class ExecutionLogDialog(QDialog):
             row = self.repository.get(self.run_id)
         except Exception:
             # 数据库离线时，本机详细日志仍可查看。
+            # 账号视图必须先经云端授权，禁止离线回退绕过归属校验。
+            if getattr(self.repository, 'account', None) is not None:
+                raise
             if not (directory / 'status.json').is_file():
                 raise
             status = json.loads((directory / 'status.json').read_text(encoding='utf-8'))
@@ -122,7 +126,7 @@ class ExecutionLogDialog(QDialog):
         self.next_refresh = time.monotonic() + 2
         try:
             row, start_seq, records, logs, artifacts, local_controller = future.result()
-            self.setWindowTitle('执行日志 · ' + row['sn'])
+            self.setWindowTitle('执行日志 · %s · %s' % (row['sn'], run_account(row) or 'None'))
             if self.last_seq is None and start_seq:
                 self.execution.appendPlainText('较早的记录已省略，可通过“查看云端日志摘要”查看。')
             self.last_seq = start_seq
@@ -153,6 +157,11 @@ class ExecutionLogDialog(QDialog):
         QDesktopServices.openUrl(QUrl(self.report_server.url('run', self.run_id, 'execution.log')))
 
     def open_local_directory(self):
+        try:
+            self.repository.get(self.run_id)
+        except Exception as exc:
+            self.status.setText(str(exc))
+            return
         directory = self.local_logs.directory(self.run_id, create=False)
         if not directory.is_dir():
             self.status.setText('本机没有该次运行的详细日志，请在执行该任务的电脑查看。')

@@ -1,6 +1,6 @@
 """仅在电池阶段等待人工操作时展示的非阻塞确认窗口。"""
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
+from PyQt5.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
                              QScrollArea, QVBoxLayout, QWidget)
 
 
@@ -17,6 +17,9 @@ class PowerConfirmationDialog(QDialog):
         hint = QLabel('请确认本批全部设备的电源已按提示就绪，整批只需确认一次。同批稍晚准备完成的设备自动沿用本次确认；后续阶段按提示切换电源，无需再次确认。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        self.batch = QComboBox()
+        self.batch.currentIndexChanged.connect(self.render_entries)
+        layout.addWidget(self.batch)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self.content = QWidget()
@@ -38,6 +41,25 @@ class PowerConfirmationDialog(QDialog):
         if entries == self.entries:
             return
         self.entries = dict(entries)
+        selected = self.selected_batch()
+        self.batch.blockSignals(True)
+        self.batch.clear()
+        batches = list(dict.fromkeys(value.get('batch_id') for value in entries.values()))
+        for batch in batches:
+            count = sum(value.get('batch_id') == batch for value in entries.values())
+            self.batch.addItem('批次 %s · 待确认 %s 台' % ((batch or '')[:8], count), batch)
+        index = self.batch.findData(selected)
+        if index >= 0:
+            self.batch.setCurrentIndex(index)
+        self.batch.blockSignals(False)
+        self.render_entries()
+
+    def selected_batch(self):
+        return self.batch.currentData()
+
+    def render_entries(self):
+        selected = self.selected_batch()
+        entries = {key: value for key, value in self.entries.items() if value.get('batch_id') == selected}
         self.confirm_button.setEnabled(bool(entries))
         while self.rows.count() > 1:
             widget = self.rows.takeAt(0).widget()

@@ -8,7 +8,7 @@ import time
 from PyQt5.QtCore import Qt, QTimer, QUrl
 from PyQt5.QtGui import QColor, QDesktopServices
 from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-                             QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+                             QInputDialog, QLabel, QMainWindow, QMessageBox,
                              QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTabWidget,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from ..adapters.discovery import Discovery
@@ -20,6 +20,8 @@ from ..domain.policies import planned_seconds, validate_plan
 from ..domain.time_display import china_time
 from ..infrastructure.config import load_config
 from ..infrastructure.repository import Repository
+from ..infrastructure.accounts import AccountRepository, DeviceOccupied, run_account
+from .login_dialog import LoginDialog
 from ..infrastructure.report_server import ReportServer
 from .plan_dialog import PlanDialog
 from .power_confirmation_dialog import PowerConfirmationDialog
@@ -41,8 +43,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1080, 720)
         self.setStyleSheet(STYLE)
         self.logger = application_logger()
-        self.repository = Repository()
-        self.service = RunService(self.repository)
+        self.account = None
+        self.session_version = 0
+        self.global_repository = Repository()
+        self.repository = AccountRepository(self.global_repository)
+        self.service = RunService(self.global_repository)
         self.report_server = ReportServer(self.repository)
         self.plan = load_config()
         self.quality_mode = False
@@ -173,7 +178,7 @@ class MainWindow(QMainWindow):
         for specs in [
             [('配置计划', self.configure, None), ('读取设备信息', self.probe_selected, 'secondary'),
              ('开始选中设备', self.start, 'start')],
-            [('停止选中设备', self.stop_selected, 'danger'), ('停止整批', self.stop_all, 'danger'),
+            [('停止选中设备', self.stop_selected, 'danger'), ('停止全部', self.stop_all, 'danger'),
              ('执行日志', self.open_current_log, 'secondary')]]:
             buttons = []
             for text, action, role in specs:
@@ -208,8 +213,8 @@ class MainWindow(QMainWindow):
         self.statistics.setObjectName('muted')
         self.statistics.setWordWrap(True)
         history_layout.addWidget(self.statistics)
-        self.history = QTableWidget(0, 6)
-        self.history.setHorizontalHeaderLabels(['创建时间（北京时间）', 'SN', '连接地址', '状态', '结论', '运行 ID'])
+        self.history = QTableWidget(0, 7)
+        self.history.setHorizontalHeaderLabels(['创建时间（北京时间）', 'SN', '连接地址', '状态', '结论', '运行 ID', '质检账号'])
         self.history.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.history.setSelectionMode(QAbstractItemView.SingleSelection)
         self.history.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -259,7 +264,14 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 10000)
 
     def job(self, function, callback, on_error=None):
-        self.jobs.append((self.work_pool.submit(function), callback, on_error))
+        version = self.session_version
+        def guarded_callback(result):
+            if version == self.session_version:
+                callback(result)
+        def guarded_error(exc):
+            if version == self.session_version:
+                (on_error or self.error)(exc)
+        self.jobs.append((self.work_pool.submit(function), guarded_callback, guarded_error))
 
     def found(self, device):
         ip = device['ip']
@@ -311,6 +323,7 @@ class MainWindow(QMainWindow):
         self.recovery_checked.add(sn)
         self.recovery_retry.pop(sn, None)
         requested = deepcopy(device)
+        account = self.account
 
         def completed(row):
             self.recovering.discard(sn)
@@ -326,7 +339,7 @@ class MainWindow(QMainWindow):
             self.run_devices[run_id] = current['ip']
             self.statuses[run_id] = json.loads(row['status'])
             if stop:
-                self.service.stop(run_id)
+                self.service.stop(run_id, account=account)
                 self.power_stopping.add(run_id)
             self.device_list.upsert(current)
             self.update_device_card(run_id)
@@ -340,13 +353,19 @@ class MainWindow(QMainWindow):
 
         def failed(exc):
             self.recovering.discard(sn)
+            if isinstance(exc, DeviceOccupied):
+                self.pending_stops.discard(sn)
+                self.log('%s：%s' % (sn, exc))
+                return
             self.recovery_retry[sn] = time.monotonic() + 10
             self.log('%s：查询/恢复云端运行失败，将自动重试：%s' % (sn, exc))
 
-        self.job(lambda: self.service.recover_device(requested), completed, failed)
+        self.job(lambda: self.service.recover_device(requested, account=account), completed, failed)
 
     def selected(self):
-        return [device for ip, device in self.devices.items() if self.device_list.cards[ip].check.isChecked()]
+        # 卡片增删会同步触发选择信号，只统计界面和数据中同时存在的设备。
+        return [self.devices[ip] for ip, card in self.device_list.cards.items()
+                if ip in self.devices and card.check.isChecked()]
 
     def update_selection_count(self):
         self.selection_label.setText('共 %s 台 · 已选 %s 台' % (len(self.devices), len(self.selected())))
@@ -428,6 +447,7 @@ class MainWindow(QMainWindow):
                 return
             self.manual_button.setText('验证连接…')
             self.log('正在通过本地 VSM 验证 %s 台主控的连接、SN 和 root 权限' % len(sns))
+            version = self.session_version
             def validate():
                 devices, errors = [], []
                 for sn in sns:
@@ -438,7 +458,7 @@ class MainWindow(QMainWindow):
                     try:
                         transport.connect()
                         devices.append(device)
-                        self.job_messages.put('%s：VSM 连接成功，已确认 root 权限' % sn)
+                        self.job_messages.put((version, '%s：VSM 连接成功，已确认 root 权限' % sn))
                     except Exception as exc:
                         errors.append('%s：%s' % (sn, exc))
                     finally:
@@ -487,7 +507,10 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 0)
             self.progress.show()
             self.log('开始子网扫描：' + (subnet or '自动识别局域网'))
+            version = self.session_version
             def progress(scanned, total):
+                if version != self.session_version:
+                    return
                 try:
                     self.scan_progress.put_nowait((scanned, total))
                 except queue.Full:
@@ -539,8 +562,9 @@ class MainWindow(QMainWindow):
         self.probing.add(ip)
         self.update_probe_button()
         self.log('正在读取设备信息：%s (%s)' % (device.get('sn', ''), ip))
+        version = self.session_version
         def read():
-            transport = create_transport(device, progress=lambda message: self.job_messages.put('%s：%s' % (ip, message)))
+            transport = create_transport(device, progress=lambda message: self.job_messages.put((version, '%s：%s' % (ip, message))))
             try:
                 return dict(transport.probe(), ip=device['ip'])
             finally:
@@ -598,23 +622,60 @@ class MainWindow(QMainWindow):
                 self.actions_layout.addWidget(button, row, col * span, 1, span)
 
     def switch_mode(self):
+        account = None
         if not self.quality_mode:
-            dialog = QInputDialog(self, Qt.Dialog | Qt.FramelessWindowHint)
-            dialog.setInputMode(QInputDialog.TextInput)
-            dialog.setLabelText('请输入质检密码')
-            dialog.setTextEchoMode(QLineEdit.Password)
-            dialog.setOkButtonText('确定')
-            dialog.setCancelButtonText('取消')
-            dialog.setMinimumWidth(320)
+            dialog = LoginDialog(self)
             if dialog.exec_() != QDialog.Accepted:
                 return
-            password = dialog.textValue()
-            if password != 'wd24qc':
-                self.show_toast('质检密码错误')
-                return
-        self.quality_mode = not self.quality_mode
+            account = dialog.account
+        self.set_account(account)
+
+    def set_account(self, account):
+        self.session_version += 1
+        self.account = account
+        self.quality_mode = account is not None
+        self.repository = AccountRepository(self.global_repository, account)
+        self.report_server.set_session(self.repository)
+        for dialog in list(self.log_dialogs.values()):
+            dialog.close()
+        self.log_dialogs.clear()
+        self.power_dialog.hide()
+        self.power_submitted.clear()
+        self.power_deferred.clear()
+        self.power_stopping.clear()
+        self.recovering.clear()
+        self.recovery_checked.clear()
+        self.recovery_retry.clear()
+        self.pending_stops.clear()
+        self.probing.clear()
+        self.scanning = False
+        self.progress.hide()
+        self.scan_button.setEnabled(True)
+        self.manual_button.setEnabled(True)
+        self.manual_button.setText('手动添加')
+        self.update_probe_button()
+        self.devices.clear()
+        self.run_devices.clear()
+        self.statuses.clear()
+        # clear 仅在整个列表清空后通知选择变化，避免逐张删除时读取残留设备。
+        self.device_list.clear()
+        self.metrics.runs.clear()
+        self.metrics.select(None)
+        self.history.setRowCount(0)
+        self.history_loading = False
+        self.detail.clear()
+        self.messages.setPlainText('')
+        self.messages.search.clear()
+        self.device_info.setText('请选择设备查看详情')
+        # 后台运行继续使用原计划与原账号；切换回来可恢复本机正在控制的卡片。
+        controls = self.service.session_controls(account)
+        for run_id, device, status in controls:
+            self.found(dict(device, run_id=run_id))
+            self.run_devices[run_id] = device['ip']
+            self.statuses[run_id] = status
+            self.update_device_card(run_id)
         self.update_action_layout()
-        mode = '质检模式' if self.quality_mode else '生产模式'
+        mode = '质检模式 · ' + account if account else '生产模式'
         self.mode_label.setText('当前模式：' + mode)
         self.mode_button.setText('切换生产模式' if self.quality_mode else '切换质检模式')
         if not self.quality_mode:
@@ -623,6 +684,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.error(exc)
         self.log('已切换为' + mode)
+        self.load_history()
 
     def reload_plan(self):
         self.plan_valid = False
@@ -663,7 +725,7 @@ class MainWindow(QMainWindow):
                 self.configure()
                 if not self.plan_valid:
                     return
-            ids = self.service.start(deepcopy(devices), self.plan)
+            ids = self.service.start(deepcopy(devices), self.plan, account=self.account)
             for run_id, device in zip(ids, devices):
                 for old_id, address in list(self.run_devices.items()):
                     if address == device['ip']:
@@ -674,6 +736,8 @@ class MainWindow(QMainWindow):
                 self.update_device_card(run_id)
                 if self.device_list.current_ip == device['ip']:
                     self.show_details(device['ip'])
+                self.device_list.cards[device['ip']].check.setChecked(False)
+            self.update_selection_count()
             self.load_history()
             self.log('已提交 %s 台设备，正在检查环境并自动部署缺失依赖，完成后开始老化' % len(ids))
         except Exception as exc:
@@ -691,7 +755,7 @@ class MainWindow(QMainWindow):
     def stop_devices(self, devices):
         for device in devices:
             if device.get('run_id') and self.service.device_busy(device['sn']):
-                self.service.stop(device['run_id'])
+                self.service.stop(device['run_id'], account=self.account)
                 self.power_stopping.add(device['run_id'])
             elif device.get('identity_source') in ('hostname', 'unverified'):
                 self.log('%s：需先读取设备信息确认真实 SN，再恢复并停止原运行' % device['sn'])
@@ -700,11 +764,11 @@ class MainWindow(QMainWindow):
                 self.recover_device(device, force=True)
 
     def stop_all(self):
-        self.service.shutdown()
+        self.service.shutdown(account=self.account)
         self.stop_devices(list(self.devices.values()))
         self.power_stopping.update(self.run_devices)
         self.refresh_power_confirmation()
-        self.log('已请求停止本工具及设备列表中的全部活动运行；正在恢复的设备连接后自动停止')
+        self.log('已请求停止当前模式可操作的全部活动运行；正在恢复的设备连接后自动停止')
 
     def waiting_power_confirmations(self):
         waiting = {}
@@ -719,7 +783,8 @@ class MainWindow(QMainWindow):
                     or b.get('confirmed') or run_id in self.power_submitted
                     or b.get('phase') not in ('charge', 'discharge') or not isinstance(b.get('index'), int)):
                 continue
-            waiting[(run_id, b['phase'], b['index'])] = {'sn': device.get('sn'), 'ip': ip}
+            waiting[(run_id, b['phase'], b['index'])] = {'sn': device.get('sn'), 'ip': ip,
+                'batch_id': self.service.batch_for_run(run_id)}
         return waiting
 
     def refresh_power_confirmation(self):
@@ -744,13 +809,15 @@ class MainWindow(QMainWindow):
 
     def confirm_battery(self):
         waiting = self.waiting_power_confirmations()
+        batch_id = self.power_dialog.selected_batch()
+        waiting = {key: value for key, value in waiting.items() if value['batch_id'] == batch_id}
         if not waiting:
             self.refresh_power_confirmation()
             return
         for run_id in {key[0] for key in waiting}:
             if run_id in self.power_submitted:
                 continue
-            submitted = self.service.confirm_batch(run_id)
+            submitted = self.service.confirm_batch(run_id, account=self.account)
             self.power_submitted.update(submitted)
             for submitted_id in submitted:
                 self.update_device_card(submitted_id)
@@ -856,7 +923,7 @@ class MainWindow(QMainWindow):
         self.statistics.setText('总计 %s · %s' % (len(rows), ' · '.join('%s %s' % item for item in counts.items())))
         self.history.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            values = [china_time(row['created_at']), row['sn'], row['ip'], row['state'], row['result'] or '', row['run_id']]
+            values = [china_time(row['created_at']), row['sn'], row['ip'], row['state'], row['result'] or '', row['run_id'], run_account(row) or 'None']
             for col, value in enumerate(values):
                 item = QTableWidgetItem(str(STATES.get(value, value) or '') if col == 3 else str(value or ''))
                 if col in (3, 4):
@@ -893,6 +960,7 @@ class MainWindow(QMainWindow):
             self.error(exc)
 
     def open_log(self, run_id):
+        self.repository.get(run_id)
         if run_id not in self.log_dialogs:
             dialog = ExecutionLogDialog(self.repository, run_id, self.report_server, self)
             self.log_dialogs[run_id] = dialog
@@ -929,7 +997,7 @@ class MainWindow(QMainWindow):
                     return
                 address = str(ipaddress.IPv4Address(address.strip()))
                 device = {'ip': address, 'sn': row['sn']}
-            self.service.resume(run_id, device=device)
+            self.service.resume(run_id, device=device, account=self.account)
             self.recovery_checked.add(device['sn'])
             self.found(dict(device, run_id=run_id))
             self.run_devices[run_id] = address
@@ -953,7 +1021,9 @@ class MainWindow(QMainWindow):
                     self.recovery_retry.pop(sn, None)
         while True:
             try:
-                self.log(self.job_messages.get_nowait())
+                version, message = self.job_messages.get_nowait()
+                if version == self.session_version:
+                    self.log(message)
             except queue.Empty:
                 break
         if self.scanning:
@@ -977,6 +1047,8 @@ class MainWindow(QMainWindow):
                 run_id, status = self.service.events.get_nowait()
             except queue.Empty:
                 break
+            if not self.service.visible(run_id, self.account):
+                continue
             previous = self.statuses.get(run_id, {})
             self.statuses[run_id] = status
             self.metrics.update_status(run_id, status)
@@ -999,14 +1071,20 @@ class MainWindow(QMainWindow):
         if changed:
             self.load_history()
         self.refresh_power_confirmation()
+        if self.closing and not self.detached and not self.service.busy(account=self.account):
+            self.detached = True
+            self.service.shutdown(detach=True)
         if self.closing and not self.service.busy() and not self.jobs:
             self.close()
 
     def closeEvent(self, event):
-        if self.service.busy():
+        if self.service.busy(account=self.account) and not self.closing:
             box = QMessageBox(self)
             box.setWindowTitle('设备仍在运行')
-            box.setText('关闭前选择如何处理设备运行。离线设备的停止命令需等待重连。')
+            message = '关闭前选择如何处理当前模式可操作的设备运行。离线设备的停止命令需等待重连。'
+            if self.account is not None:
+                message += '其他账号的设备继续运行。'
+            box.setText(message)
             stop = box.addButton('停止并等待', QMessageBox.AcceptRole)
             detach = box.addButton('设备继续，退出后可恢复补采', QMessageBox.DestructiveRole)
             cancel = box.addButton('取消', QMessageBox.RejectRole)
@@ -1017,7 +1095,10 @@ class MainWindow(QMainWindow):
             self.closing = True
             self.refresh_power_confirmation()
             self.detached = box.clickedButton() == detach
-            self.service.shutdown(detach=self.detached)
+            self.service.shutdown(detach=self.detached, account=self.account)
+        if not self.service.busy(account=self.account):
+            self.detached = True
+            self.service.shutdown(detach=True)
         if self.service.busy() or self.jobs:
             self.closing = True
             self.log('正在结束控制线程，请稍候。')

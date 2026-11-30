@@ -21,6 +21,12 @@ class StartupDialog(QDialog):
             return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'src', 'ui', 'icon',
                                 'vdian.ico')
 
+    def ui_font(self, size, bold=False):
+        font = QFont(self.font())
+        font.setPointSize(size)
+        font.setBold(bold)
+        return font
+
     def init_ui(self):
         self.setWindowTitle('智能设备产测工具 - 选择模式')
         self.setMinimumSize(700, 560)
@@ -59,14 +65,14 @@ class StartupDialog(QDialog):
 
         # 标题
         title = QLabel('智能设备产测工具')
-        title.setFont(QFont('Microsoft YaHei', 14, QFont.Bold))
+        title.setFont(self.ui_font(14, bold=True))
         title.setAlignment(Qt.AlignCenter)
         title.setStyleSheet('color: #1976D2; margin-bottom: 10px;')
         layout.addWidget(title)
 
         # 副标题
         subtitle = QLabel('请选择产测工具类型')
-        subtitle.setFont(QFont('Microsoft YaHei', 9))
+        subtitle.setFont(self.ui_font(9))
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setStyleSheet('color: #757575; margin-bottom: 20px;')
         layout.addWidget(subtitle)
@@ -85,7 +91,7 @@ class StartupDialog(QDialog):
         ]
         for index, (text, mode) in enumerate(tools):
             button = QPushButton(text)
-            button.setFont(QFont('Microsoft YaHei', 12))
+            button.setFont(self.ui_font(12))
             button.setMinimumHeight(92)
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda checked=False, selected_mode=mode: self.select_mode(selected_mode))

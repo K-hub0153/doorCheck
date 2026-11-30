@@ -1,0 +1,12 @@
+# 质检账号；可修改密码或将 enabled 设为 false 停用。
+accounts:
+  - {username: wd2401, password: wd24qc01, enabled: true}
+  - {username: wd2402, password: wd24qc02, enabled: true}
+  - {username: wd2403, password: wd24qc03, enabled: true}
+  - {username: wd2404, password: wd24qc04, enabled: true}
+  - {username: wd2405, password: wd24qc05, enabled: true}
+  - {username: wd2406, password: wd24qc06, enabled: true}
+  - {username: wd2407, password: wd24qc07, enabled: true}
+  - {username: wd2408, password: wd24qc08, enabled: true}
+  - {username: wd2409, password: wd24qc09, enabled: true}
+  - {username: wd2410, password: wd24qc10, enabled: true}

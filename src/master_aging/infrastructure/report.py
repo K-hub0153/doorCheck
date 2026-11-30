@@ -14,6 +14,7 @@ from ..domain.models import ITEMS
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import GENERIC_MONITOR_REASON, LTE_SCOPE, item_reason, item_scope
 from ..domain.time_display import china_time
+from .accounts import run_account
 
 STYLE = '''body{font:15px system-ui,sans-serif;color:#263449;background:#f3f6fa;margin:0}
 main{max-width:1200px;margin:auto;padding:32px}h1{font-size:26px}h2{font-size:20px;margin-top:32px}
@@ -301,6 +302,7 @@ def render_report(repository, run_id):
     result = row['result'] or 'INCOMPLETE'
     body = '<h1>主控设备老化报告</h1><p>SN：' + text(row['sn']) + ' · <b class="' + text(result) + '">' + text(result) + '</b></p>'
     body += '<div class="card">批次：' + text(row['batch_id']) + '<br>运行：' + text(run_id)
+    body += '<br>质检账号：' + text(run_account(row) or 'None')
     body += '<br>创建（北京时间）：' + text(local_time(row['created_at'])) + '<br>结束（北京时间）：' + text(local_time(status.get('finished_at'))) + '<br>状态：' + text(row['state']) + '<br>墙钟运行秒数：' + text(status.get('wall_s')) + '<br>数据存储：MySQL 集中存储</div>'
     if status.get('interruption'):
         evidence = status['interruption']
@@ -338,7 +340,7 @@ def render_batch(repository, batch_id):
     rows = repository.runs(batch_id=batch_id)
     if not rows:
         raise ValueError('批次不存在')
-    body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p><table><tr><th>SN</th><th>IP</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
+    body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p><table><tr><th>SN</th><th>IP</th><th>质检账号</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
     totals = {}
     batch_curves = {label: [] for label in CURVE_LABELS}
     for row in rows:
@@ -353,7 +355,7 @@ def render_batch(repository, batch_id):
         result = row['result'] or 'INCOMPLETE'
         totals[result] = totals.get(result, 0) + 1
         relative = '../../run/' + row['run_id'] + '/report.html'
-        body += '<tr><td>' + text(row['sn']) + '</td><td>' + text(row['ip']) + '</td><td>' + text(environment.get('cabinet_id', environment.get('chamber_id'))) + '</td><td>' + text(row['state']) + '</td><td class="' + text(result) + '">' + text(result) + '</td><td><a href="' + text(relative) + '">逐设备报告</a></td></tr>'
+        body += '<tr><td>' + text(row['sn']) + '</td><td>' + text(row['ip']) + '</td><td>' + text(run_account(row) or 'None') + '</td><td>' + text(environment.get('cabinet_id', environment.get('chamber_id'))) + '</td><td>' + text(row['state']) + '</td><td class="' + text(result) + '">' + text(result) + '</td><td><a href="' + text(relative) + '">逐设备报告</a></td></tr>'
     body += '</table><p>' + text(json.dumps(totals, ensure_ascii=False)) + '</p>'
     body += '<h2>本批采样曲线汇总</h2><p>横轴为各设备自首次采样起经过的分钟数，颜色区分设备。同一指标共用坐标轴；缺失采样不连线。可直接打印或保存为 PDF 用于汇报。</p>'
     body += ''.join(comparison_chart(label, series) for label, series in batch_curves.items())

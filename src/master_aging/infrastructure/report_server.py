@@ -12,6 +12,7 @@ from .repository import StorageUnavailable
 class ReportServer:
     def __init__(self, repository):
         self.repository = repository
+        self._session_lock = threading.RLock()
         self.token = secrets.token_urlsafe(24)
         owner = self
 
@@ -31,7 +32,7 @@ class ReportServer:
                     self.send_error(404)
                     return
                 try:
-                    content, content_type, download = owner.content(parts[1:])
+                    content, content_type, download = owner.content(parts[1:], token=parts[0])
                     if isinstance(content, str):
                         content = content.encode('utf-8')
                     self.send_response(200)
@@ -64,7 +65,18 @@ class ReportServer:
         return 'http://127.0.0.1:%s/%s/%s/%s/%s' % (
             self.server.server_port, self.token, kind, quote(identity, safe=''), resource)
 
-    def content(self, parts):
+    def set_session(self, repository):
+        with self._session_lock:
+            self.repository = repository
+            self.token = secrets.token_urlsafe(24)
+
+    def content(self, parts, token=None):
+        with self._session_lock:
+            if token is not None and not secrets.compare_digest(token, self.token):
+                raise ValueError('报告会话已失效')
+            return self._content(parts)
+
+    def _content(self, parts):
         kind, identity, *resource = parts
         identity = unquote(identity)
         name = '/'.join(resource)
