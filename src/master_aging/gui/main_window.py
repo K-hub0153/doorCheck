@@ -350,6 +350,7 @@ class MainWindow(QMainWindow):
                 return
             run_id = row['run_id']
             current['run_id'] = run_id
+            current['batch_id'] = row['batch_id']
             self.run_devices[run_id] = current['ip']
             self.statuses[run_id] = json.loads(row['status'])
             if stop:
@@ -672,6 +673,7 @@ class MainWindow(QMainWindow):
             dialog.close()
         self.log_dialogs.clear()
         self.power_dialog.hide()
+        self.power_dialog.reset_submission()
         self.power_submitted.clear()
         self.power_deferred.clear()
         self.power_stopping.clear()
@@ -707,7 +709,7 @@ class MainWindow(QMainWindow):
             # 收尾补采线程可能仍在运行，但已结束的测试不属于自动恢复的设备列表。
             if status.get('state') in ('FINISHED', 'BLOCKED'):
                 continue
-            self.found(dict(device, run_id=run_id), recover=False)
+            self.found(dict(device, run_id=run_id, batch_id=self.service.batch_for_run(run_id)), recover=False)
             self.run_devices[run_id] = device['ip']
             self.statuses[run_id] = status
             self.update_device_card(run_id)
@@ -770,6 +772,7 @@ class MainWindow(QMainWindow):
                         self.run_devices.pop(old_id)
                 self.run_devices[run_id] = device['ip']
                 self.devices[device['ip']]['run_id'] = run_id
+                self.devices[device['ip']]['batch_id'] = self.service.batch_for_run(run_id)
                 self.statuses[run_id] = {'state': 'PREFLIGHT', 'items': {}, 'result': None}
                 self.update_device_card(run_id)
                 if self.device_list.current_ip == device['ip']:
@@ -816,13 +819,17 @@ class MainWindow(QMainWindow):
             item = status.get('items', {}).get('battery')
             b = status.get('battery', {})
             if (self.closing or run_id in self.power_stopping or device.get('run_id') != run_id
-                    or status.get('state') not in ('RUNNING', 'WAIT_OPERATOR')
+                    or status.get('state') not in ('RUNNING', 'WAIT_OPERATOR', 'RECONNECTING')
                     or item is None or item.get('result') is not None or b.get('state') != 'WAIT_OPERATOR'
-                    or b.get('confirmed') or run_id in self.power_submitted
+                    or b.get('confirmed')
                     or b.get('phase') not in ('charge', 'discharge') or not isinstance(b.get('index'), int)):
                 continue
+            local_batch = self.service.batch_for_run(run_id)
             waiting[(run_id, b['phase'], b['index'])] = {'sn': device.get('sn'), 'ip': ip,
-                'batch_id': self.service.batch_for_run(run_id)}
+                'batch_id': local_batch or device.get('batch_id') or run_id,
+                'pending': run_id in self.power_submitted and local_batch is not None
+                           and not status.get('reconnect_paused'),
+                'connection_error': status.get('connection_error', '')}
         return waiting
 
     def refresh_power_confirmation(self):
@@ -848,19 +855,34 @@ class MainWindow(QMainWindow):
     def confirm_battery(self):
         waiting = self.waiting_power_confirmations()
         batch_id = self.power_dialog.selected_batch()
-        waiting = {key: value for key, value in waiting.items() if value['batch_id'] == batch_id}
-        if not waiting:
+        waiting = {key: value for key, value in waiting.items()
+                   if value['batch_id'] == batch_id and not value['pending']}
+        if not waiting or batch_id in self.power_dialog.submitting:
             self.refresh_power_confirmation()
             return
-        for run_id in {key[0] for key in waiting}:
-            if run_id in self.power_submitted:
-                continue
-            submitted = self.service.confirm_batch(run_id, account=self.account)
+        run_id = next(iter(waiting))[0]
+        account = self.account
+        self.power_dialog.set_submitting(batch_id, True, '正在接回所选批次的原任务，请稍候。')
+
+        def completed(result):
+            submitted = result['submitted']
             self.power_submitted.update(submitted)
             for submitted_id in submitted:
                 self.update_device_card(submitted_id)
-        self.log('已确认整批电源条件；同批设备准备完成后自动提交确认，等待设备响应')
-        self.refresh_power_confirmation()
+            message = '批次 %s：已登记 %s 台电源确认，等待连接和设备响应；同批稍晚准备完成的设备自动沿用确认' % (batch_id[:8], len(submitted))
+            if result['errors']:
+                message += '。部分设备未能恢复，请检查后重试：' + '；'.join(result['errors'].values())
+            self.power_dialog.set_submitting(batch_id, False, message)
+            self.log(message)
+            self.refresh_power_confirmation()
+
+        def failed(exc):
+            message = '电源确认未完成：' + str(exc)
+            self.power_dialog.set_submitting(batch_id, False, message)
+            self.log(message)
+            self.refresh_power_confirmation()
+
+        self.job(lambda: self.service.confirm_batch(run_id, account=account, batch_id=batch_id), completed, failed)
 
     @staticmethod
     def battery_hint(status, confirmation_pending=False):
@@ -905,7 +927,8 @@ class MainWindow(QMainWindow):
         if status.get('storage_error'):
             live += '\n' + status['storage_error']
         battery = status.get('battery', {})
-        pending = (run_id in self.power_submitted and battery.get('state') == 'WAIT_OPERATOR'
+        pending = (run_id in self.power_submitted and self.service.batch_for_run(run_id) is not None
+                   and not status.get('reconnect_paused') and battery.get('state') == 'WAIT_OPERATOR'
                    and not battery.get('confirmed') and status.get('items', {}).get('battery', {}).get('result') is None)
         hint = self.battery_hint(status, pending)
         if hint:
@@ -1014,7 +1037,7 @@ class MainWindow(QMainWindow):
             status.setdefault('result', row['result'])
             if status['state'] in ('FINISHED', 'BLOCKED'):
                 continue
-            device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'],
+            device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'], 'batch_id': row['batch_id'],
                       'identity_source': 'serial_id', 'discovery_note': '云端原运行记录'}
             if is_vsm(device):
                 device['transport'] = 'vsm'
@@ -1124,7 +1147,7 @@ class MainWindow(QMainWindow):
                 device = {'ip': address, 'sn': row['sn']}
             self.service.resume(run_id, device=device, account=self.account)
             self.recovery_checked.add(device['sn'])
-            self.found(dict(device, run_id=run_id))
+            self.found(dict(device, run_id=run_id, batch_id=row['batch_id']))
             self.run_devices[run_id] = address
             self.statuses[run_id] = json.loads(row['status'])
             self.update_device_card(run_id)
@@ -1190,6 +1213,13 @@ class MainWindow(QMainWindow):
                         self.error('%s：%s' % (self.devices[ip]['sn'], status['error']))
                 if status.get('battery', {}).get('confirmed') and not previous.get('battery', {}).get('confirmed'):
                     self.log('%s：设备已收到电源确认，电池老化开始计时' % self.devices[ip]['sn'])
+                if (status.get('reconnect_paused') and status.get('battery', {}).get('state') == 'WAIT_OPERATOR'
+                        and not status.get('battery', {}).get('confirmed')
+                        and status.get('items', {}).get('battery', {}).get('result') is None):
+                    self.power_submitted.discard(run_id)
+                    batch_id = self.service.batch_for_run(run_id) or self.devices[ip].get('batch_id') or run_id
+                    self.power_dialog.set_submitting(batch_id, False,
+                        '电源确认尚未送达设备：%s；检查连接权限后可重新点击确认。' % reason)
                 if status.get('hardware') and status['hardware'] != previous.get('hardware'):
                     self.apply_device_info(dict(status['hardware'], ip=ip))
                 self.update_device_card(run_id)

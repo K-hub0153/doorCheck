@@ -188,21 +188,54 @@ class RunService:
                 self.active[run_id]['stop'].set()
                 self.active[run_id]['wake'].set()
 
-    def confirm_batch(self, run_id, account=None):
-        """人工确认作用于整批；尚在部署的设备待首次等待电源时自动提交。"""
-        with self._lock:
-            if run_id in self.active and not can_access_owner(self.run_accounts.get(run_id), account):
-                raise ValueError('不能操作其他账号的运行')
-            if run_id not in self.active:
-                return []
-            batch_id = self.active[run_id]['batch_id']
-            self.power_confirmed_batches.add(batch_id)
-            ids = []
-            for member_id, control in self.active.items():
-                if control['batch_id'] == batch_id:
-                    ids.append(member_id)
-                    self._queue_power_confirmation(control)
-            return ids
+    def confirm_batch(self, run_id, account=None, batch_id=None):
+        """接回云端原批次并登记人工确认；包含同批尚未准备完成的设备。
+
+        涉及云端读取和恢复，调用方必须在后台执行。返回排队的运行及逐台恢复失败原因，
+        排队成功不代表设备已收到确认，最终以设备状态为准。
+        """
+        account = validate_account(account)
+        with self._recovery_lock:
+            row = require_access(self.repository.get(run_id), account)
+            if batch_id is not None and row['batch_id'] != batch_id:
+                raise ValueError('所选批次已变化，请刷新后重新确认')
+            batch_id = row['batch_id']
+            if not batch_id:
+                raise ValueError('原运行缺少批次编号，无法确认整批电源')
+            rows = self.repository.runs(unfinished=True, batch_id=batch_id)
+            # 在恢复任何设备之前校验整批归属，不能通过批次操作绕过账号权限。
+            for member in rows:
+                require_access(member, account)
+                if member['batch_id'] != batch_id:
+                    raise ValueError('云端批次数据不一致，请刷新后重新确认')
+            errors = {}
+            eligible = {member['run_id'] for member in rows if member['state'] not in ('FINISHED', 'BLOCKED')}
+            for member in rows:
+                if member['state'] in ('FINISHED', 'BLOCKED'):
+                    continue
+                member_id = member['run_id']
+                with self._lock:
+                    active = member_id in self.active
+                if not active:
+                    try:
+                        # 使用原 run_id、原计划和原归属；不会创建新的老化任务。
+                        self._resume(member_id, None, None, False, account)
+                    except Exception as exc:
+                        errors[member_id] = '%s：%s' % (member['sn'], exc)
+            with self._lock:
+                ids = [member_id for member_id, control in self.active.items()
+                       if member_id in eligible and control['batch_id'] == batch_id
+                       and can_access_owner(self.run_accounts.get(member_id), account)
+                       and not control['stop'].is_set()
+                       and control['status'].get('state') not in ('FINISHED', 'BLOCKED')]
+                if not ids:
+                    raise ValueError('未能提交电源确认：' + ('；'.join(errors.values()) or
+                                     '本批没有可确认的活动任务，请刷新设备状态'))
+                self.power_confirmed_batches.add(batch_id)
+                for member_id in ids:
+                    self._queue_power_confirmation(self.active[member_id])
+                    self.active[member_id]['wake'].set()
+            return {'batch_id': batch_id, 'submitted': ids, 'errors': errors}
 
     def _queue_power_confirmation(self, control):
         # 调用方持有 _lock；各设备仍使用自己的阶段/序号，保留设备端核验与重试。
