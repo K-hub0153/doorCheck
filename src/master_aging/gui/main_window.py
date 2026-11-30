@@ -704,6 +704,9 @@ class MainWindow(QMainWindow):
         # 后台运行继续使用原计划与原账号；切换回来可恢复本机正在控制的卡片。
         controls = self.service.session_controls(account)
         for run_id, device, status in controls:
+            # 收尾补采线程可能仍在运行，但已结束的测试不属于自动恢复的设备列表。
+            if status.get('state') in ('FINISHED', 'BLOCKED'):
+                continue
             self.found(dict(device, run_id=run_id), recover=False)
             self.run_devices[run_id] = device['ip']
             self.statuses[run_id] = status
@@ -995,16 +998,22 @@ class MainWindow(QMainWindow):
         self.job(self.repository.runs, complete, failed)
 
     def restore_history_devices(self, rows):
-        """每个会话从云端恢复各 SN 最近一次可见任务，未完成任务自动接回控制。"""
+        """仅恢复各 SN 最新一次尚未结束的任务；历史结果留在历史记录页。"""
         known = {device['sn'] for device in self.devices.values()}
         restored = []
         for row in rows:  # Repository 按创建时间倒序；同一 SN 只显示最近一次。
             if row['sn'] in known:
                 continue
             known.add(row['sn'])
+            # 先记录最新一次，再筛选状态；不能把更早残留的“老化中”任务翻出来。
+            # sync_complete 仅表示日志/附件是否补齐，不能据此把已结束任务恢复成设备卡片。
+            if row['state'] in ('FINISHED', 'BLOCKED'):
+                continue
             status = json.loads(row['status'])
             status.setdefault('state', row['state'])
             status.setdefault('result', row['result'])
+            if status['state'] in ('FINISHED', 'BLOCKED'):
+                continue
             device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'],
                       'identity_source': 'serial_id', 'discovery_note': '云端原运行记录'}
             if is_vsm(device):
@@ -1020,7 +1029,7 @@ class MainWindow(QMainWindow):
             # admin 用于查看全部账号的数据；不要在登录时自动接管所有账号的 VSM 连接。
             # 管理员仍可在历史记录中选中运行后手动「恢复补采」。
             auto_recover = self.account != ADMIN_ACCOUNT
-            if auto_recover and (row['state'] not in ('FINISHED', 'BLOCKED') or not row['sync_complete']):
+            if auto_recover:
                 restored.append(device)
         if self.device_list.current_ip is not None:
             self.show_details(self.device_list.current_ip)
