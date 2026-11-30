@@ -1,5 +1,6 @@
-# 质检账号；可修改密码或将 enabled 设为 false 停用。
+# 质检账号和管理员账号；可修改密码或将 enabled 设为 false 停用。
 accounts:
+  - {username: admin, password: wd24qc, enabled: true}
   - {username: wd2401, password: wd24qc01, enabled: true}
   - {username: wd2402, password: wd24qc02, enabled: true}
   - {username: wd2403, password: wd24qc03, enabled: true}

@@ -7,6 +7,7 @@ import threading
 import time
 
 from ..adapters.transport import create_transport, is_vsm
+from ..adapters.vsm import VSMUnavailable
 from ..adapters.environment import DeploymentCancelled
 from ..domain.models import digest, new_id, utc_now
 from ..domain.interruption import finish_interrupted
@@ -14,7 +15,8 @@ from ..domain.policies import validate_plan
 from ..infrastructure.repository import StorageUnavailable, RunOwned
 from ..infrastructure.local_logs import LocalLogs
 from ..infrastructure.log_summary import CLOUD_INTERVAL_S, cloud_status, state_signature
-from ..infrastructure.accounts import DeviceOccupied, require_access, run_account, validate_account
+from ..infrastructure.accounts import (ADMIN_ACCOUNT, DeviceOccupied, can_access_owner,
+                                       require_access, run_account, validate_account)
 
 
 class RunService:
@@ -111,7 +113,7 @@ class RunService:
 
     def visible(self, run_id, account=None):
         with self._lock:
-            return account is None or (run_id in self.run_accounts and self.run_accounts[run_id] == account)
+            return run_id in self.run_accounts and can_access_owner(self.run_accounts[run_id], account)
 
     def batch_for_run(self, run_id):
         with self._lock:
@@ -121,7 +123,7 @@ class RunService:
         with self._lock:
             return [(run_id, deepcopy(value['device']), deepcopy(value['status']))
                     for run_id, value in self.active.items()
-                    if account is None or self.run_accounts.get(run_id) == account]
+                    if can_access_owner(self.run_accounts.get(run_id), account)]
 
     def recover_device(self, device, account=None):
         """扫描或手动添加后，仅接回该 SN 的原任务，不创建新批次。"""
@@ -129,7 +131,7 @@ class RunService:
             return None
         row = self.repository.unfinished_for_sn(device['sn'])
         if row:
-            if account is not None and run_account(row) != account:
+            if not can_access_owner(run_account(row), account):
                 if row['state'] in ('FINISHED', 'BLOCKED'):
                     return None
                 raise DeviceOccupied('设备已被其他账号的任务占用，不能恢复或停止；请待原任务结束')
@@ -180,7 +182,7 @@ class RunService:
 
     def stop(self, run_id, account=None):
         with self._lock:
-            if account is not None and self.run_accounts.get(run_id) != account:
+            if run_id in self.active and not can_access_owner(self.run_accounts.get(run_id), account):
                 raise ValueError('不能操作其他账号的运行')
             if run_id in self.active:
                 self.active[run_id]['stop'].set()
@@ -189,7 +191,7 @@ class RunService:
     def confirm_batch(self, run_id, account=None):
         """人工确认作用于整批；尚在部署的设备待首次等待电源时自动提交。"""
         with self._lock:
-            if account is not None and self.run_accounts.get(run_id) != account:
+            if run_id in self.active and not can_access_owner(self.run_accounts.get(run_id), account):
                 raise ValueError('不能操作其他账号的运行')
             if run_id not in self.active:
                 return []
@@ -546,6 +548,31 @@ class RunService:
                     last_status.update(state='FINISHED', result='ABORTED', error=str(exc), cleanup_confirmed=True)
                     self._store(run_id, last_status)
                     return
+                except VSMUnavailable as exc:
+                    # 权限/认证失败是确定性错误，不能按网络波动无限重连。
+                    if not exc.retryable:
+                        if not launched:
+                            last_status.update(state='BLOCKED', result='BLOCKED', error=str(exc))
+                            self._store(run_id, last_status)
+                        else:
+                            # 无权限不能推断远端负载已结束；仅暂停本机自动重连，原任务可手动恢复。
+                            last_status.update(state='RECONNECTING',
+                                               connection_error=str(exc) + ' 自动重连已暂停，请检查权限/配置后手动恢复补采。',
+                                               reconnect_paused=True,
+                                               stop_pending=control['stop'].is_set())
+                            self.notify(run_id, last_status)
+                        return
+                    failures += 1
+                    if not launched:
+                        last_status.update(state='BLOCKED', result='BLOCKED', error=str(exc))
+                        self._store(run_id, last_status)
+                        return
+                    last_status.update(state='RECONNECTING', connection_error=str(exc),
+                                       stop_pending=control['stop'].is_set())
+                    self._store(run_id, last_status)
+                    if transport:
+                        transport.close()
+                        transport = None
                 except ValueError as exc:
                     if validated_status and validated_status['state'] in ('FINISHED', 'BLOCKED'):
                         last_status = validated_status
@@ -570,7 +597,10 @@ class RunService:
                         transport.close()
                         transport = None
                 # 确认落盘和执行器消费异步发生；短时加快查询，读取异常时避免持续高频轮询。
-                delay = 0.2 if time.monotonic() < confirmation_poll_until and not failures else min(10, 2 + failures)
+                delay = (min(300, 5 * (2 ** min(failures - 1, 6)))
+                         if failures and is_vsm(device) else
+                         0.2 if time.monotonic() < confirmation_poll_until and not failures
+                         else min(10, 2 + failures))
                 control['wake'].wait(delay)
         except RunOwned as exc:
             last_status['storage_error'] = str(exc)
@@ -605,7 +635,7 @@ class RunService:
             self.detaching.set()
         with self._lock:
             for run_id, control in self.active.items():
-                if account is not None and self.run_accounts.get(run_id) != account:
+                if not detach and not can_access_owner(self.run_accounts.get(run_id), account):
                     continue
                 if not detach:
                     control['stop'].set()
@@ -613,9 +643,9 @@ class RunService:
         if detach and not self.busy():
             self.pool.shutdown(wait=False)
 
-    def busy(self, account=None):
+    def busy(self, account=ADMIN_ACCOUNT):
         with self._lock:
-            return any(account is None or self.run_accounts.get(run_id) == account for run_id in self.active)
+            return any(can_access_owner(self.run_accounts.get(run_id), account) for run_id in self.active)
 
     def device_busy(self, sn):
         with self._lock:

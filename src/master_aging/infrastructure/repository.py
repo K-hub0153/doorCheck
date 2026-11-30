@@ -8,7 +8,7 @@ from copy import deepcopy
 import pymysql
 
 from .config import database_settings
-from .log_summary import CLOUD_INTERVAL_S, cloud_record, cloud_status, important_metric, compact
+from .log_summary import cloud_record, cloud_status, compact
 from ..domain.models import utc_now
 from ..domain.interruption import finish_interrupted
 
@@ -203,9 +203,6 @@ class Repository:
                 raise ValueError('运行不存在')
             if offset is not None and offset <= row['record_offset']:
                 return  # 本机详细日志从头补采时，已提交的云端部分无需再次写入。
-            db.execute("SELECT payload FROM master_aging_record WHERE run_id=%s AND kind='metric' ORDER BY seq DESC LIMIT 1", (run_id,))
-            previous = db.fetchone()
-            previous = json.loads(previous['payload']) if previous else None
             existing_records = {}
             if records:
                 db.execute('SELECT seq,payload FROM master_aging_record WHERE run_id=%s AND seq BETWEEN %s AND %s',
@@ -218,17 +215,15 @@ class Repository:
                 if existing:
                     saved = json.loads(existing)
                     saved.pop('received_at', None)
+                    saved.pop('cloud_metric_interval_s', None)
                     if cloud_record(saved) != summary:
                         raise ValueError('相同运行/序号的设备记录内容发生变化')
                     continue
-                if record['kind'] == 'metric':
-                    if (previous and previous.get('boot_id') == record.get('boot_id')
-                            and (record['seq'] < previous['seq']
-                                 or (0 <= record['monotonic'] - previous['monotonic'] < CLOUD_INTERVAL_S
-                                     and not important_metric(record)))):
-                        continue
-                    previous = record
                 payload = dict(summary, received_at=utc_now())
+                if record['kind'] == 'metric':
+                    # 保存每个采样的指标摘要；原始工具输出仍不入库。
+                    # 缺少此标记的旧记录按原来的 5 分钟精度显示。
+                    payload['cloud_metric_interval_s'] = 0
                 inserts.append((run_id, record['seq'], record['kind'], encode(payload)))
             if inserts:
                 db.executemany('INSERT INTO master_aging_record (run_id,seq,kind,payload) VALUES (%s,%s,%s,%s)', inserts)
@@ -267,6 +262,20 @@ class Repository:
                 sql += ' WHERE ' + ' AND '.join(conditions)
             db.execute(sql + ' ORDER BY created_at DESC,run_id', args)
             return [self._run_row(row) for row in db.fetchall()]
+
+    def records_for_runs(self, run_ids, kind='metric'):
+        """批次报告一次读取所需指标，避免每台设备重复建立数据库连接。"""
+        run_ids = list(dict.fromkeys(run_ids))
+        records = {run_id: [] for run_id in run_ids}
+        if not run_ids:
+            return records
+        with self.connection() as db:
+            placeholders = ','.join(['%s'] * len(run_ids))
+            db.execute('SELECT run_id,payload FROM master_aging_record WHERE run_id IN ('
+                       + placeholders + ') AND kind=%s ORDER BY run_id,seq', (*run_ids, kind))
+            for row in db.fetchall():
+                records[row['run_id']].append(json.loads(row['payload']))
+        return records
 
     def get(self, run_id):
         with self.connection() as db:

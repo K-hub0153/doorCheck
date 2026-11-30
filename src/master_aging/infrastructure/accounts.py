@@ -1,25 +1,54 @@
-"""本地质检账号与云端运行归属。生产模式（None）可查看全部任务。"""
+"""本地账号与云端运行归属。None 表示生产模式，admin 表示全量管理视图。"""
 import hmac
 import json
+import os
 import re
+import tempfile
 
 import yaml
 
 from .config import app_dir
+
+ADMIN_ACCOUNT = 'admin'
 
 
 class DeviceOccupied(ValueError):
     """仅暴露占用情况，不向其他账号提供运行编号、报告或日志。"""
 
 
+def load_accounts():
+    path = app_dir() / 'config/master_aging/accounts.yaml'
+    with path.open(encoding='utf-8') as stream:
+        config = yaml.safe_load(stream) or {}
+    if not isinstance(config, dict):
+        raise ValueError('账号配置格式无效')
+    accounts = config.get('accounts', [])
+    if not isinstance(accounts, list) or any(not isinstance(account, dict) for account in accounts):
+        raise ValueError('账号配置格式无效')
+    if not any(account.get('username') == ADMIN_ACCOUNT for account in accounts):
+        # 安装版保留已有账号文件；升级时补入新增账号，不覆盖用户密码或停用状态。
+        accounts.append({'username': ADMIN_ACCOUNT, 'password': 'wd24qc', 'enabled': True})
+        config['accounts'] = accounts
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                             prefix='accounts-', suffix='.tmp', delete=False) as stream:
+                temporary = stream.name
+                yaml.safe_dump(config, stream, allow_unicode=True, sort_keys=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+    return accounts
+
+
 def authenticate(username, password):
     username = username.strip()
     if not username or not password:
         raise ValueError('请输入账号和密码')
-    with (app_dir() / 'config/master_aging/accounts.yaml').open(encoding='utf-8') as stream:
-        accounts = (yaml.safe_load(stream) or {}).get('accounts', [])
-    if not isinstance(accounts, list) or any(not isinstance(account, dict) for account in accounts):
-        raise ValueError('质检账号配置格式无效')
+    accounts = load_accounts()
     for account in accounts:
         if (account.get('enabled', True) and account.get('username') == username
                 and hmac.compare_digest(str(account.get('password', '')).encode(), password.encode())):
@@ -33,13 +62,21 @@ def validate_account(account):
     return account
 
 
+def can_access_owner(owner, account):
+    """判断账号是否能查看或控制归属为 owner 的运行。"""
+    return (account == ADMIN_ACCOUNT or
+            (account is None and owner is None) or
+            (account is not None and account != ADMIN_ACCOUNT and owner == account))
+
+
 def run_account(row):
-    snapshot = json.loads(row['snapshot']) if isinstance(row['snapshot'], str) else row['snapshot']
-    return snapshot.get('_access', {}).get('account')
+    snapshot = row.get('snapshot') or {}
+    snapshot = json.loads(snapshot) if isinstance(snapshot, str) else snapshot
+    return (snapshot.get('_access') or {}).get('account')
 
 
 def require_access(row, account):
-    if not row or (account is not None and run_account(row) != account):
+    if not row or not can_access_owner(run_account(row), account):
         raise ValueError('运行不存在或不属于当前账号')
     return row
 
@@ -51,6 +88,10 @@ class AccountRepository:
         self.account = validate_account(account)
 
     @property
+    def production_only(self):
+        return self.account is None
+
+    @property
     def description(self):
         return self._repository.description
 
@@ -59,11 +100,20 @@ class AccountRepository:
 
     def runs(self, unfinished=False, batch_id=None):
         return [row for row in self._repository.runs(unfinished=unfinished, batch_id=batch_id)
-                if self.account is None or run_account(row) == self.account]
+                if can_access_owner(run_account(row), self.account)]
 
     def records(self, run_id, *args, **kwargs):
         self.get(run_id)
         return self._repository.records(run_id, *args, **kwargs)
+
+    def records_for_runs(self, run_ids, kind='metric'):
+        run_ids = list(dict.fromkeys(run_ids))
+        if not run_ids:
+            return {}
+        visible = {row['run_id'] for row in self.runs()}
+        if any(run_id not in visible for run_id in run_ids):
+            raise ValueError('运行不存在或无权访问')
+        return self._repository.records_for_runs(run_ids, kind=kind)
 
     def controller_logs(self, run_id, *args, **kwargs):
         self.get(run_id)

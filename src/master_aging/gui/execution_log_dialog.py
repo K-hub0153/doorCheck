@@ -67,7 +67,8 @@ class ExecutionLogDialog(QDialog):
         except Exception:
             # 数据库离线时，本机详细日志仍可查看。
             # 账号视图必须先经云端授权，禁止离线回退绕过归属校验。
-            if getattr(self.repository, 'account', None) is not None:
+            if (getattr(self.repository, 'account', None) is not None
+                    or getattr(self.repository, 'production_only', False)):
                 raise
             if not (directory / 'status.json').is_file():
                 raise

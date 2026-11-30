@@ -5,12 +5,12 @@ import json
 import queue
 import time
 
-from PyQt5.QtCore import Qt, QTimer, QUrl
+from PyQt5.QtCore import Qt, QTimer, QUrl, QSize
 from PyQt5.QtGui import QColor, QDesktopServices
 from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
                              QInputDialog, QLabel, QMainWindow, QMessageBox,
                              QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTabWidget,
-                             QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                             QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 from ..adapters.discovery import Discovery
 from ..adapters.transport import create_transport, is_vsm
 from ..adapters.vsm import check_environment, check_platform, manual_device
@@ -20,7 +20,7 @@ from ..domain.policies import planned_seconds, validate_plan
 from ..domain.time_display import china_time
 from ..infrastructure.config import load_config
 from ..infrastructure.repository import Repository
-from ..infrastructure.accounts import AccountRepository, DeviceOccupied, run_account
+from ..infrastructure.accounts import ADMIN_ACCOUNT, AccountRepository, DeviceOccupied, run_account
 from .login_dialog import LoginDialog
 from ..infrastructure.report_server import ReportServer
 from .plan_dialog import PlanDialog
@@ -28,7 +28,7 @@ from .power_confirmation_dialog import PowerConfirmationDialog
 from .execution_log_dialog import ExecutionLogDialog
 from ..infrastructure.local_logs import application_logger, log_root
 from .metrics_panel import MetricsPanel
-from .device_list_panel import DeviceListPanel
+from .device_list_panel import DeviceListPanel, action_icon
 from .discovery_dialogs import DeviceSelectionDialog, InterfaceDialog
 from .manual_device_dialog import ManualDeviceDialog
 from .log_view import LogView
@@ -59,6 +59,9 @@ class MainWindow(QMainWindow):
         except (ValueError, KeyError, TypeError) as exc:
             plan_error = str(exc)
         self.devices, self.run_devices, self.statuses = {}, {}, {}
+        self.restore_devices_pending = True
+        self.history_retry = 0
+        self.metric_queries = {}
         self.log_dialogs = {}
         self.jobs, self.work_pool = [], ThreadPoolExecutor(max_workers=4, thread_name_prefix='aging-discovery')
         self.probing, self.job_messages = set(), queue.Queue()
@@ -155,6 +158,16 @@ class MainWindow(QMainWindow):
         self.mode_label = QLabel('当前模式：生产模式')
         mode_row.addWidget(self.mode_label)
         self.mode_button = self.button('切换质检模式', self.switch_mode, mode_row, 'secondary')
+        self.account_button = QToolButton()
+        self.account_button.setObjectName('deviceAction')
+        self.account_button.setIcon(action_icon('switch_account'))
+        self.account_button.setIconSize(QSize(20, 20))
+        self.account_button.setFixedSize(32, 32)
+        self.account_button.setToolTip('登录 / 切换账号')
+        self.account_button.setAccessibleName('切换账号')
+        self.account_button.setCursor(Qt.PointingHandCursor)
+        self.account_button.clicked.connect(self.switch_account)
+        mode_row.addWidget(self.account_button)
         right.addLayout(mode_row)
         content = QWidget()
         content_layout = QVBoxLayout(content)
@@ -273,7 +286,7 @@ class MainWindow(QMainWindow):
                 (on_error or self.error)(exc)
         self.jobs.append((self.work_pool.submit(function), guarded_callback, guarded_error))
 
-    def found(self, device):
+    def found(self, device, recover=True):
         ip = device['ip']
         previous = self.devices.get(ip)
         if (previous and previous['sn'] != device['sn']
@@ -311,7 +324,8 @@ class MainWindow(QMainWindow):
         self.update_selection_count()
         if new:
             self.log('发现：%s (%s)' % (device.get('sn', ''), ip))
-        self.recover_device(self.devices[ip])
+        if recover:
+            self.recover_device(self.devices[ip])
 
     def recover_device(self, device, force=False):
         sn = device['sn']
@@ -355,6 +369,19 @@ class MainWindow(QMainWindow):
             self.recovering.discard(sn)
             if isinstance(exc, DeviceOccupied):
                 self.pending_stops.discard(sn)
+                # 不在当前账号的活动设备不留在列表中，也不暴露其运行和结果。
+                for ip, current in list(self.devices.items()):
+                    if current['sn'] == sn:
+                        self.devices.pop(ip)
+                        for identity, address in list(self.run_devices.items()):
+                            if address == ip:
+                                self.run_devices.pop(identity)
+                                self.statuses.pop(identity, None)
+                        self.device_list.remove(ip)
+                if not self.devices:
+                    self.device_info.setText('请选择设备查看详情')
+                    self.metrics.select(None)
+                    self.detail.clear()
                 self.log('%s：%s' % (sn, exc))
                 return
             self.recovery_retry[sn] = time.monotonic() + 10
@@ -622,13 +649,18 @@ class MainWindow(QMainWindow):
                 self.actions_layout.addWidget(button, row, col * span, 1, span)
 
     def switch_mode(self):
-        account = None
-        if not self.quality_mode:
-            dialog = LoginDialog(self)
-            if dialog.exec_() != QDialog.Accepted:
-                return
-            account = dialog.account
-        self.set_account(account)
+        if self.account is None:
+            self.switch_account()
+        else:
+            self.set_account(None)
+
+    def switch_account(self):
+        dialog = LoginDialog(self)
+        if self.account is not None:
+            dialog.username.setText(self.account)
+            dialog.username.selectAll()
+        if dialog.exec_() == QDialog.Accepted:
+            self.set_account(dialog.account)
 
     def set_account(self, account):
         self.session_version += 1
@@ -659,10 +691,12 @@ class MainWindow(QMainWindow):
         self.statuses.clear()
         # clear 仅在整个列表清空后通知选择变化，避免逐张删除时读取残留设备。
         self.device_list.clear()
-        self.metrics.runs.clear()
-        self.metrics.select(None)
+        self.metrics.clear()
+        self.metric_queries.clear()
         self.history.setRowCount(0)
         self.history_loading = False
+        self.restore_devices_pending = True
+        self.history_retry = 0
         self.detail.clear()
         self.messages.setPlainText('')
         self.messages.search.clear()
@@ -670,12 +704,13 @@ class MainWindow(QMainWindow):
         # 后台运行继续使用原计划与原账号；切换回来可恢复本机正在控制的卡片。
         controls = self.service.session_controls(account)
         for run_id, device, status in controls:
-            self.found(dict(device, run_id=run_id))
+            self.found(dict(device, run_id=run_id), recover=False)
             self.run_devices[run_id] = device['ip']
             self.statuses[run_id] = status
             self.update_device_card(run_id)
         self.update_action_layout()
-        mode = '质检模式 · ' + account if account else '生产模式'
+        mode = ('管理员 · admin' if account == ADMIN_ACCOUNT else
+                '质检模式 · ' + account if account else '生产模式')
         self.mode_label.setText('当前模式：' + mode)
         self.mode_button.setText('切换生产模式' if self.quality_mode else '切换质检模式')
         if not self.quality_mode:
@@ -892,7 +927,9 @@ class MainWindow(QMainWindow):
         ip = ip or self.device_list.current_ip
         device = self.devices.get(ip)
         if device:
-            self.metrics.select(device.get('run_id'))
+            run_id = device.get('run_id')
+            self.metrics.select(run_id)
+            self.load_metrics(run_id)
             status = self.statuses.get(device.get('run_id'), device)
             state = status.get('result') or STATES.get(status.get('state'), status.get('state', '待配置'))
             self.device_info.setText('SN: %s    连接: %s    状态: %s' % (device.get('sn', '待读取'), ip, state))
@@ -901,17 +938,96 @@ class MainWindow(QMainWindow):
                 self.device_info.setText(self.device_info.text() + '\n' + hint)
             self.detail.setPlainText(json.dumps(status, ensure_ascii=False, indent=2))
 
+    def load_metrics(self, run_id):
+        """按需从当前账号的云端视图补齐曲线；不依赖执行电脑上的本地日志。"""
+        if not run_id or self.closing:
+            return
+        query = self.metric_queries.setdefault(run_id, {'after_seq': 0, 'next_at': 0})
+        if query.get('loading') or query.get('complete') or time.monotonic() < query['next_at']:
+            return
+        query['loading'] = True
+        self.metrics.set_message(run_id, '读取云端采样…')
+        # 固定仓储视图，避免工作线程执行期间切换账号后读到新会话的数据。
+        repository, after_seq = self.repository, query['after_seq']
+        def fetch():
+            row = repository.get(run_id)
+            snapshot = json.loads(row['snapshot'])
+            records, cursor = [], after_seq
+            while True:
+                page = repository.records(run_id, kind='metric', after_seq=cursor, limit=1000)
+                records.extend(page)
+                if page:
+                    cursor = page[-1]['seq']
+                if len(page) < 1000:
+                    break
+            return row, records, cursor, snapshot.get('max_sample_gap_s', 120)
+        def complete(result):
+            row, records, cursor, gap_limit = result
+            self.metrics.load_history(run_id, records, gap_limit)
+            query.update(loading=False, after_seq=cursor, next_at=time.monotonic() + 10,
+                         complete=row['state'] in ('FINISHED', 'BLOCKED') and bool(row['sync_complete']))
+            query.pop('error', None)
+            self.metrics.set_message(run_id, '')
+        def failed(exc):
+            query.update(loading=False, next_at=time.monotonic() + 10)
+            if query.get('error') != str(exc):
+                self.log('云端曲线读取失败：' + str(exc))
+            query['error'] = str(exc)
+            self.metrics.set_message(run_id, '云端采样读取失败，重试中')
+        self.job(fetch, complete, failed)
+
     def load_history(self):
         if getattr(self, 'history_loading', False):
             return
         self.history_loading = True
+        self.history_retry = 0
         def complete(rows):
             self.history_loading = False
             self._show_history(rows)
+            if self.restore_devices_pending:
+                self.restore_history_devices(rows)
+                self.restore_devices_pending = False
         def failed(exc):
             self.history_loading = False
             self.statistics.setText('读取历史失败：' + str(exc))
+            if self.restore_devices_pending:
+                self.history_retry = time.monotonic() + 10
         self.job(self.repository.runs, complete, failed)
+
+    def restore_history_devices(self, rows):
+        """每个会话从云端恢复各 SN 最近一次可见任务，未完成任务自动接回控制。"""
+        known = {device['sn'] for device in self.devices.values()}
+        restored = []
+        for row in rows:  # Repository 按创建时间倒序；同一 SN 只显示最近一次。
+            if row['sn'] in known:
+                continue
+            known.add(row['sn'])
+            status = json.loads(row['status'])
+            status.setdefault('state', row['state'])
+            status.setdefault('result', row['result'])
+            device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'],
+                      'identity_source': 'serial_id', 'discovery_note': '云端原运行记录'}
+            if is_vsm(device):
+                device['transport'] = 'vsm'
+            # 已恢复的本机活动任务优先，历史旧地址不能替换另一个 SN 的卡片。
+            if device['ip'] in self.devices and self.devices[device['ip']]['sn'] != device['sn']:
+                continue
+            self.found(device, recover=False)
+            self.run_devices[row['run_id']] = device['ip']
+            self.statuses[row['run_id']] = status
+            self.metrics.update_status(row['run_id'], status)
+            self.update_device_card(row['run_id'])
+            # admin 用于查看全部账号的数据；不要在登录时自动接管所有账号的 VSM 连接。
+            # 管理员仍可在历史记录中选中运行后手动「恢复补采」。
+            auto_recover = self.account != ADMIN_ACCOUNT
+            if auto_recover and (row['state'] not in ('FINISHED', 'BLOCKED') or not row['sync_complete']):
+                restored.append(device)
+        if self.device_list.current_ip is not None:
+            self.show_details(self.device_list.current_ip)
+        self.update_selection_count()
+        # 先展示云端进度，再异步连接；离线设备仍显示原任务并沿用重连机制。
+        for device in restored:
+            self.recover_device(device)
 
     def _show_history(self, rows):
         selected = self.history.item(self.history.currentRow(), 5)
@@ -1012,6 +1128,9 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, '操作未完成', str(error))
 
     def tick(self):
+        if (not self.closing and self.restore_devices_pending and self.history_retry
+                and time.monotonic() >= self.history_retry):
+            self.load_history()
         for sn, due in list(self.recovery_retry.items()):
             if not self.closing and time.monotonic() >= due:
                 device = next((d for d in self.devices.values() if d['sn'] == sn), None)
@@ -1070,6 +1189,7 @@ class MainWindow(QMainWindow):
             changed = True
         if changed:
             self.load_history()
+        self.load_metrics(self.metrics.selected_run)
         self.refresh_power_confirmation()
         if self.closing and not self.detached and not self.service.busy(account=self.account):
             self.detached = True
@@ -1082,7 +1202,7 @@ class MainWindow(QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle('设备仍在运行')
             message = '关闭前选择如何处理当前模式可操作的设备运行。离线设备的停止命令需等待重连。'
-            if self.account is not None:
+            if self.account != ADMIN_ACCOUNT:
                 message += '其他账号的设备继续运行。'
             box.setText(message)
             stop = box.addButton('停止并等待', QMessageBox.AcceptRole)

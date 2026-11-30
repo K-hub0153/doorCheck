@@ -1,6 +1,7 @@
 """云端只保存报告所需指标，原始采样与工具输出保留在本地日志。"""
 from copy import deepcopy
 
+# 普通状态更新的节流间隔，与指标入库策略独立。
 CLOUD_INTERVAL_S = 300
 
 
@@ -28,19 +29,11 @@ def cloud_record(record):
     return result
 
 
-def important_metric(record):
-    data = record['data']
-    return bool(data.get('kernel_errors') or data.get('kernel_log_gap')
-                or data.get('lte', {}).get('ok') is False
-                or data.get('battery', {}).get('valid') is False
-                or data.get('ddr_process_memory', {}).get('vm_swap_bytes', 0) > 0)
-
-
 def cloud_status(status):
     result = compact(status)
     if status.get('latest'):
         result['latest'] = cloud_record({'kind': 'metric', 'data': status['latest']})['data']
-    result['logging'] = {'cloud_metric_interval_s': CLOUD_INTERVAL_S,
+    result['logging'] = {'cloud_metric_interval_s': 0, 'cloud_metrics': 'every_sample',
                          'details': 'local', 'cloud_records': 'summary'}
     return result
 

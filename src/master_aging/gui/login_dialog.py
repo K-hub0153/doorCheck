@@ -7,12 +7,12 @@ class LoginDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.account = None
-        self.setWindowTitle('质检账号登录')
+        self.setWindowTitle('账号登录 / 切换账号')
         self.setMinimumWidth(360)
         layout = QVBoxLayout(self)
         form = QFormLayout()
         self.username, self.password = QLineEdit(), QLineEdit()
-        self.username.setPlaceholderText('例如 wd2401')
+        self.username.setPlaceholderText('请输入质检账号')
         self.password.setEchoMode(QLineEdit.Password)
         form.addRow('账号', self.username)
         form.addRow('密码', self.password)

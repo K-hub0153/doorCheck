@@ -74,25 +74,32 @@ class ReportServer:
         with self._session_lock:
             if token is not None and not secrets.compare_digest(token, self.token):
                 raise ValueError('报告会话已失效')
-            return self._content(parts)
+            repository = self.repository
+            session_token = self.token
+        # 云端查询和报告生成可能很慢，不能持有 GUI 切换账号也需要的会话锁。
+        result = self._content(parts, repository)
+        with self._session_lock:
+            if session_token != self.token:
+                raise ValueError('报告会话已失效')
+        return result
 
-    def _content(self, parts):
+    def _content(self, parts, repository):
         kind, identity, *resource = parts
         identity = unquote(identity)
         name = '/'.join(resource)
         if kind == 'batch' and name == 'report.html':
-            return render_batch(self.repository, identity), 'text/html; charset=utf-8', None
+            return render_batch(repository, identity), 'text/html; charset=utf-8', None
         if kind != 'run':
             raise ValueError('未知报告')
-        row = self.repository.get(identity)
+        row = repository.get(identity)
         if not row:
             raise ValueError('运行不存在')
         if name == 'report.html':
-            return render_report(self.repository, identity), 'text/html; charset=utf-8', None
+            return render_report(repository, identity), 'text/html; charset=utf-8', None
         if name == 'execution.log':
-            return execution_log(self.repository, identity), 'text/plain; charset=utf-8', None
+            return execution_log(repository, identity), 'text/plain; charset=utf-8', None
         if name == 'controller.log':
-            logs = self.repository.controller_logs(identity)
+            logs = repository.controller_logs(identity)
             return ''.join('%s %s\n' % (r['created_at'], r['message']) for r in logs), 'text/plain; charset=utf-8', None
         if name == 'summary.json':
             return row['status'], 'application/json; charset=utf-8', 'summary.json'
@@ -101,13 +108,13 @@ class ReportServer:
         if name == 'manifest.json':
             return row['manifest'] or '{}', 'application/json; charset=utf-8', 'manifest.json'
         if name == 'records.json':
-            return json.dumps(self.repository.records(identity), ensure_ascii=False), 'application/json; charset=utf-8', 'records.json'
+            return json.dumps(repository.records(identity), ensure_ascii=False), 'application/json; charset=utf-8', 'records.json'
         if name == 'metrics.csv':
-            return render_metrics(self.repository.records(identity)), 'text/csv; charset=utf-8', 'metrics.csv'
+            return render_metrics(repository.records(identity)), 'text/csv; charset=utf-8', 'metrics.csv'
         if len(resource) == 2 and resource[0] == 'device':
             filename = unquote(resource[1])
             # 原始附件作为下载，禁止将设备提供的 HTML/脚本当报告执行。
-            return self.repository.artifact(identity, filename), 'application/octet-stream', filename
+            return repository.artifact(identity, filename), 'application/octet-stream', filename
         raise ValueError('未知报告资源')
 
     def close(self):

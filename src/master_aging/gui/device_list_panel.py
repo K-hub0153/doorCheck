@@ -22,6 +22,12 @@ def action_icon(kind):
             painter.drawRoundedRect(6, 6, 8, 8, 1, 1)
             painter.drawLine(3, 10, 3, 3)
             painter.drawLine(3, 3, 10, 3)
+        elif kind == 'switch_account':
+            painter.drawEllipse(4, 1, 5, 5)
+            painter.drawArc(1, 7, 10, 9, 0, 180 * 16)
+            painter.drawLine(9, 10, 14, 10)
+            painter.drawLine(12, 8, 14, 10)
+            painter.drawLine(14, 10, 12, 12)
         else:
             painter.drawLine(2, 4, 14, 4)
             painter.drawLine(6, 2, 10, 2)

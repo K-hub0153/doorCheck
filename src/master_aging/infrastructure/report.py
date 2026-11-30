@@ -169,15 +169,23 @@ def finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def cloud_gap_limit(records, snapshot):
+    # 兼容同一原任务内旧版的 5 分钟摘要及升级后逐条保存的采样。
+    interval = max((record.get('cloud_metric_interval_s', 300)
+                    for record in records if record['kind'] == 'metric'), default=0)
+    return max(snapshot.get('max_sample_gap_s', 120), interval * 2)
+
+
 def reduce_points(valid):
     # 每桶保留极大/极小，保证温度或电流尖峰不会被平均隐藏。
     if len(valid) > 600:
         width = max(1, len(valid) // 300)
-        reduced = []
+        reduced = [valid[0]]
         for start in range(0, len(valid), width):
             bucket = valid[start:start + width]
             reduced.extend(sorted({min(bucket, key=lambda p: p[1]), max(bucket, key=lambda p: p[1])}))
-        valid = reduced
+        reduced.append(valid[-1])
+        valid = sorted(set(reduced))
     return valid
 
 
@@ -316,8 +324,7 @@ def render_report(repository, run_id):
         body += '<tr><td>' + text(ITEMS.get(key, key)) + '</td><td>' + text(item.get('planned_s')) + '</td><td>' + text(round(item.get('effective_s', 0), 2)) + '</td><td class="' + text(item_result) + '">' + text(item_result) + '</td><td>' + text(reasons[key]) + '<br>' + text(item_scope(key, item)) + '</td></tr>'
     body += '</table><p><small>CPU/DDR/存储等为合成负载。日志或时长不足不能判通过。</small></p>'
     curves = metric_curves(records)
-    cloud_interval = status.get('logging', {}).get('cloud_metric_interval_s')
-    gap_limit = max(snapshot.get('max_sample_gap_s', 40), cloud_interval * 2) if cloud_interval else snapshot.get('max_sample_gap_s', 40)
+    gap_limit = cloud_gap_limit(records, snapshot)
     body += '<h2>采样曲线</h2><p>云端保留关键事件和精简指标；详细日志保存在执行任务电脑的 logs/master_aging 目录。</p><div class="grid">' + ''.join(chart(key, points, gap_limit) for key, points in curves.items()) + '</div>'
     body += event_timeline(records, reasons)
     for title, value in (('硬件与固件', status.get('hardware')), ('环境记录', snapshot.get('environment')),
@@ -340,16 +347,16 @@ def render_batch(repository, batch_id):
     rows = repository.runs(batch_id=batch_id)
     if not rows:
         raise ValueError('批次不存在')
+    all_records = repository.records_for_runs([row['run_id'] for row in rows], kind='metric')
     body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p><table><tr><th>SN</th><th>IP</th><th>质检账号</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
     totals = {}
     batch_curves = {label: [] for label in CURVE_LABELS}
     for row in rows:
         snapshot = json.loads(row['snapshot'])
         environment = snapshot.get('environment', {})
-        records = repository.records(row['run_id'], kind='metric')
+        records = all_records[row['run_id']]
         origin = records[0]['monotonic'] if records else 0
-        cloud_interval = json.loads(row['status']).get('logging', {}).get('cloud_metric_interval_s')
-        gap_limit = max(snapshot.get('max_sample_gap_s', 40), cloud_interval * 2) if cloud_interval else snapshot.get('max_sample_gap_s', 40)
+        gap_limit = cloud_gap_limit(records, snapshot)
         for label, points in metric_curves(records).items():
             batch_curves[label].append((row['sn'], [(x - origin, y) for x, y in points], gap_limit))
         result = row['result'] or 'INCOMPLETE'

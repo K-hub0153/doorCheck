@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -30,6 +31,8 @@ class VSMUnavailable(RuntimeError):
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_GAP = 0.5
 _next_login = 0.0
+_COMMAND_LOCK = threading.Lock()
+_command_cache = None
 
 
 def check_platform():
@@ -41,6 +44,26 @@ def local_command(settings=None):
     """Finder 启动没有终端 PATH；从用户登录 shell 获取已有别名。"""
     check_platform()
     settings = settings if settings is not None else vsm_settings()
+    # 管理员恢复大量设备时复用 shell 解析结果；不能每个设备/每次重连都启动登录 shell。
+    files = [os.path.expanduser('~/' + name) for name in ('.zshenv', '.zprofile', '.zshrc', '.zlogin')]
+    signature = tuple((path, os.stat(path).st_mtime_ns if os.path.isfile(path) else None) for path in files)
+    key = (settings['command'], os.environ.get('PATH'), signature)
+    global _command_cache
+    with _COMMAND_LOCK:
+        if _command_cache and _command_cache['key'] == key and time.monotonic() < _command_cache['until']:
+            if _command_cache.get('error'):
+                raise VSMUnavailable(_command_cache['error'], retryable=False)
+            return list(_command_cache['args'])
+        try:
+            args = _resolve_local_command(settings)
+        except VSMUnavailable as exc:
+            _command_cache = {'key': key, 'until': time.monotonic() + 10, 'error': str(exc)}
+            raise
+        _command_cache = {'key': key, 'until': time.monotonic() + 300, 'args': tuple(args)}
+        return list(args)
+
+
+def _resolve_local_command(settings):
     command = settings['command']
     if not command:
         script = ('if (( $+aliases[vsm] )); then '
@@ -48,23 +71,33 @@ def local_command(settings=None):
                   'elif (( $+commands[vsm] )); then '
                   'printf "\\0AGING_VSM\\0%s\\0" "$commands[vsm]"; fi')
         try:
-            result = subprocess.run(['/bin/zsh', '-lic', script], capture_output=True,
-                                    timeout=10, check=False)
+            process = subprocess.Popen(['/bin/zsh', '-lic', script], stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                output, _ = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                # 登录脚本可派生 brew 等子进程，超时必须结束整个组，避免重试留下孤儿进程。
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise
         except (OSError, subprocess.TimeoutExpired):
-            raise VSMUnavailable('无法读取本地 VSM 配置，请检查登录 shell 或配置 vsm.yaml。') from None
-        _, separator, value = result.stdout.partition(b'\0AGING_VSM\0')
+            raise VSMUnavailable('无法读取本地 VSM 配置，请检查登录 shell 或配置 vsm.yaml。', retryable=False) from None
+        _, separator, value = output.partition(b'\0AGING_VSM\0')
         if separator:
             command = value.split(b'\0', 1)[0].decode('utf-8')
     try:
         args = shlex.split(command)
     except ValueError:
-        raise VSMUnavailable('VSM 命令格式错误，请检查引号和登录参数。') from None
+        raise VSMUnavailable('VSM 命令格式错误，请检查引号和登录参数。', retryable=False) from None
     if not args:
         raise VSMUnavailable('当前环境未配置 VSM。请先安装客户端并配置 vsm 命令或别名，'
-                             '也可在 config/master_aging/vsm.yaml 填写完整命令。')
+                             '也可在 config/master_aging/vsm.yaml 填写完整命令。', retryable=False)
     executable = shutil.which(os.path.expanduser(args[0]))
     if not executable:
-        raise VSMUnavailable('找不到可执行的本地 VSM 客户端，请检查安装路径和执行权限。')
+        raise VSMUnavailable('找不到可执行的本地 VSM 客户端，请检查安装路径和执行权限。', retryable=False)
     args[0] = executable
     return args
 
