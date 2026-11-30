@@ -19,7 +19,7 @@ def cloud_record(record):
     data = result['data']
     if record['kind'] == 'metric':
         data = {key: data[key] for key in ('sample_monotonic', 'sample_utc', 'cpu',
-                'temperature_c', 'battery', 'lte', 'ddr_process_memory', 'kernel_errors', 'kernel_log_gap')
+                'temperature_c', 'battery', 'lte', 'ddr_process_memory', 'kernel_errors', 'kernel_log_gap', 'kernel_log')
                 if key in data}
         memory = result['data'].get('memory', {})
         data['memory'] = {key: memory[key] for key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree')

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
+from .kernel_log import KernelLog
 
 
 def read(path, default=''):
@@ -86,7 +87,10 @@ def probe():
 class SystemCollector:
     def __init__(self):
         self.previous_cpu = None
-        self.kernel_tail = command(['dmesg']).splitlines()[-1:]
+        self.kernel_log = KernelLog(command)
+
+    def close(self):
+        self.kernel_log.close()
 
     def sample(self):
         values = [int(v) for v in read('/proc/stat').splitlines()[0].split()[1:9]]
@@ -100,20 +104,11 @@ class SystemCollector:
                        'system_pct': delta[2] * 100.0 / total, 'iowait_pct': delta[4] * 100.0 / total}
         self.previous_cpu = values
         freq = {p: read(p) for p in glob.glob('/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq')}
-        kernel = command(['dmesg']).splitlines()
-        gap = bool(self.kernel_tail and self.kernel_tail[0] not in kernel)
-        if self.kernel_tail and self.kernel_tail[0] in kernel:
-            new_kernel = kernel[kernel.index(self.kernel_tail[0]) + 1:]
-        else:
-            new_kernel = kernel
-        self.kernel_tail = kernel[-1:]
-        errors = [line for line in new_kernel if re.search(
-            r'out of memory|oom-kill|killed process|BUG:|kernel panic|I/O error|hardware error|EDAC.*(?:error|uncorrect)', line, re.I)]
         return {'sample_monotonic': time.monotonic(), 'sample_utc': datetime.now(timezone.utc).isoformat(),
                 'cpu': cpu, 'temperature_c': temperatures(), 'memory': memory(),
                 'frequency_khz': freq, 'load': read('/proc/loadavg'),
                 'diskstats': read('/proc/diskstats'), 'vmstat': read('/proc/vmstat'),
-                'kernel_new': new_kernel[-200:], 'kernel_errors': errors, 'kernel_log_gap': gap}
+                **self.kernel_log.sample()}
 
 
 def battery_sample(bus):

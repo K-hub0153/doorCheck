@@ -771,7 +771,14 @@ class Supervisor:
         if data.get('kernel_errors'):
             self.safety_reason = '检测到新的内核错误: ' + '；'.join(data['kernel_errors'])
         if data.get('kernel_log_gap'):
-            raise RuntimeError('内核环形日志缺段，证据不足')
+            # 先保存触发停止的原始样本；已有 OOM/I/O 等错误时优先保留 FAIL 证据。
+            self.emit('metric', data)
+            self.status['latest'] = data
+            if self.safety_reason:
+                return
+            detail = data.get('kernel_log', {})
+            raise RuntimeError('内核环形日志缺段，证据不足（%s）: %s' % (
+                detail.get('source', 'unknown'), json.dumps(detail.get('gap'), ensure_ascii=False)))
         if self.plan['items']['battery']['enabled']:
             data['battery'] = collectors.battery_sample(self.info['battery_bus'])
             if self.stop_requested.is_set():
@@ -936,6 +943,11 @@ class Supervisor:
             if hasattr(self, 'guard_thread'):
                 self.guard_thread.join(timeout=3)
             cleanup_errors = []
+            if hasattr(self, 'collector'):
+                try:
+                    self.collector.close()
+                except Exception as exc:
+                    cleanup_errors.append('内核采集器关闭失败: ' + str(exc))
             storage_retried = any(name.startswith('storage_') for name in self.processes)
             for name in list(self.processes):
                 try:
