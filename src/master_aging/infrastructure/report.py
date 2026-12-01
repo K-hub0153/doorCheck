@@ -15,6 +15,7 @@ from ..domain.execution_log import format_record
 from ..domain.diagnostics import GENERIC_MONITOR_REASON, LTE_SCOPE, item_reason, item_scope
 from ..domain.time_display import china_time
 from .accounts import run_account
+from .report_view import report_rows, report_run
 
 STYLE = '''body{font:15px system-ui,sans-serif;color:#263449;background:#f3f6fa;margin:0}
 main{max-width:1200px;margin:auto;padding:32px}h1{font-size:26px}h2{font-size:20px;margin-top:32px}
@@ -299,9 +300,8 @@ def render_metrics(records):
 
 @serialized
 def render_report(repository, run_id):
-    row = repository.get(run_id)
-    if not row:
-        raise ValueError('运行不存在')
+    row = report_run(repository, run_id)
+    run_id = row['run_id']
     status, snapshot = json.loads(row['status']), json.loads(row['snapshot'])
     records = repository.records(run_id)
     items = status.get('items', {})
@@ -344,7 +344,7 @@ def render_report(repository, run_id):
 
 @serialized
 def render_batch(repository, batch_id):
-    rows = repository.runs(batch_id=batch_id)
+    rows = report_rows(repository, batch_id=batch_id)
     if not rows:
         raise ValueError('批次不存在')
     all_records = repository.records_for_runs([row['run_id'] for row in rows], kind='metric')

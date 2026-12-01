@@ -8,9 +8,11 @@ from copy import deepcopy
 import pymysql
 
 from .config import database_settings
+from .accounts import run_account
 from .log_summary import cloud_record, cloud_status, compact
 from ..domain.models import utc_now
 from ..domain.interruption import finish_interrupted
+from ..domain.connection import connection_metadata, restore_connection, saved_connection, uses_vsm
 
 
 class StorageUnavailable(RuntimeError):
@@ -111,17 +113,27 @@ class Repository:
         """整批原子创建，并锁定 SN，防止多台 PC 并发启动同一设备。"""
         now = utc_now()
         with self.connection() as db:
+            replacements = {}
             for run_id, device, plan in sorted(entries, key=lambda entry: entry[1]['sn']):
                 db.execute('INSERT IGNORE INTO master_aging_device (sn) VALUES (%s)', (device['sn'],))
                 db.execute('SELECT run_id FROM master_aging_device WHERE sn=%s FOR UPDATE', (device['sn'],))
                 previous = db.fetchone()['run_id']
                 if previous:
-                    db.execute('SELECT state,sync_complete FROM master_aging_run WHERE run_id=%s', (previous,))
+                    db.execute('SELECT state,result,snapshot FROM master_aging_run WHERE run_id=%s', (previous,))
                     row = db.fetchone()
                     if row and row['state'] not in ('FINISHED', 'BLOCKED'):
                         raise ValueError('设备 %s 存在未结束的运行，请先恢复并结束原运行' % device['sn'])
+                    if (row and row['state'] == 'BLOCKED' and row['result'] == 'BLOCKED'
+                            and run_account(row) == run_account({'snapshot': plan})):
+                        replacements[run_id] = previous
             db.execute('INSERT INTO master_aging_batch (batch_id,created_at) VALUES (%s,%s)', (batch_id, now))
             for run_id, device, plan in entries:
+                plan = deepcopy(plan)
+                plan['_connection'] = saved_connection(device)
+                # 仅声明展示替代关系，原运行的证据和游标保持独立。
+                plan.pop('_replaces_preflight_run', None)
+                if run_id in replacements:
+                    plan['_replaces_preflight_run'] = replacements[run_id]
                 status = {'state': 'PREFLIGHT', 'items': {}, 'result': None}
                 db.execute('''INSERT INTO master_aging_run
                     (run_id,batch_id,sn,ip,created_at,state,result,snapshot,run_status)
@@ -167,7 +179,18 @@ class Repository:
 
     def update_ip(self, run_id, ip):
         with self.connection() as db:
-            db.execute('UPDATE master_aging_run SET ip=%s WHERE run_id=%s', (ip, run_id))
+            db.execute('SELECT * FROM master_aging_run WHERE run_id=%s FOR UPDATE', (run_id,))
+            rows = self._connection_rows(db, [db.fetchone()])
+            if not rows:
+                raise ValueError('运行不存在')
+            row = rows[0]
+            snapshot = json.loads(row['snapshot'])
+            device = dict(row, ip=ip)
+            # VSM 身份不能被扫描/硬件探测返回的局域网 IP 覆盖。
+            connection = saved_connection(device)
+            snapshot['_connection'] = connection
+            db.execute('UPDATE master_aging_run SET ip=%s,snapshot=%s WHERE run_id=%s',
+                       (connection['ip'], encode(snapshot), run_id))
 
     def save_manifest(self, run_id, manifest):
         with self.connection() as db:
@@ -261,7 +284,7 @@ class Repository:
             if conditions:
                 sql += ' WHERE ' + ' AND '.join(conditions)
             db.execute(sql + ' ORDER BY created_at DESC,run_id', args)
-            return [self._run_row(row) for row in db.fetchall()]
+            return self._connection_rows(db, db.fetchall())
 
     def records_for_runs(self, run_ids, kind='metric'):
         """批次报告一次读取所需指标，避免每台设备重复建立数据库连接。"""
@@ -280,7 +303,8 @@ class Repository:
     def get(self, run_id):
         with self.connection() as db:
             db.execute('SELECT * FROM master_aging_run WHERE run_id=%s', (run_id,))
-            return self._run_row(db.fetchone())
+            rows = self._connection_rows(db, [db.fetchone()])
+            return rows[0] if rows else None
 
     def unfinished_for_sn(self, sn):
         """优先恢复活动任务；已结束的任务只自动恢复设备当前关联的一次。"""
@@ -292,7 +316,19 @@ class Repository:
             rows = db.fetchall()
             if len(rows) > 1:
                 raise ValueError('设备 %s 存在多个未同步运行，请在历史记录中选择原运行恢复' % sn)
-            return self._run_row(rows[0]) if rows else None
+            restored = self._connection_rows(db, rows)
+            return restored[0] if restored else None
+
+    def _connection_rows(self, db, rows):
+        rows = [self._run_row(row) for row in rows if row is not None]
+        legacy = [row['run_id'] for row in rows if not connection_metadata(row) and not uses_vsm(row)]
+        vsm_runs = set()
+        if legacy:
+            placeholders = ','.join(['%s'] * len(legacy))
+            db.execute('SELECT DISTINCT run_id FROM master_aging_ctrl_log WHERE run_id IN ('
+                       + placeholders + ') AND message LIKE %s', (*legacy, 'DEPLOYING %VSM%'))
+            vsm_runs = {row['run_id'] for row in db.fetchall()}
+        return [restore_connection(row, row['run_id'] in vsm_runs) for row in rows]
 
     @staticmethod
     def _run_row(row):

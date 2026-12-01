@@ -7,6 +7,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from .report import render_report, render_batch, execution_log, render_metrics
 from .repository import StorageUnavailable
+from .report_view import report_run
 
 
 class ReportServer:
@@ -91,9 +92,8 @@ class ReportServer:
             return render_batch(repository, identity), 'text/html; charset=utf-8', None
         if kind != 'run':
             raise ValueError('未知报告')
-        row = repository.get(identity)
-        if not row:
-            raise ValueError('运行不存在')
+        row = report_run(repository, identity)
+        identity = row['run_id']
         if name == 'report.html':
             return render_report(repository, identity), 'text/html; charset=utf-8', None
         if name == 'execution.log':

@@ -1,9 +1,10 @@
 """按设备连接地址选择传输，VSM 地址可直接保存和恢复。"""
 from .ssh_transport import SSHTransport
+from ..domain.connection import uses_vsm
 
 
 def is_vsm(device):
-    return device.get('transport') == 'vsm' or device.get('ip', '').startswith('vsm:')
+    return uses_vsm(device)
 
 
 def create_transport(device, **kwargs):

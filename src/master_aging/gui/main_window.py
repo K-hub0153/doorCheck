@@ -23,6 +23,7 @@ from ..infrastructure.repository import Repository
 from ..infrastructure.accounts import ADMIN_ACCOUNT, AccountRepository, DeviceOccupied, run_account
 from .login_dialog import LoginDialog
 from ..infrastructure.report_server import ReportServer
+from ..infrastructure.report_view import report_rows
 from .plan_dialog import PlanDialog
 from .power_confirmation_dialog import PowerConfirmationDialog
 from .execution_log_dialog import ExecutionLogDialog
@@ -288,6 +289,10 @@ class MainWindow(QMainWindow):
         self.jobs.append((self.work_pool.submit(function), guarded_callback, guarded_error))
 
     def found(self, device, recover=True):
+        previous_vsm = next((d for d in self.devices.values()
+                             if d['sn'] == device['sn'] and is_vsm(d)), None)
+        if previous_vsm:
+            device = dict(device, ip=previous_vsm['ip'], transport='vsm')
         ip = device['ip']
         previous = self.devices.get(ip)
         if (previous and previous['sn'] != device['sn']
@@ -349,6 +354,9 @@ class MainWindow(QMainWindow):
                 if stop:
                     self.log('%s：没有需要停止的云端运行' % sn)
                 return
+            if is_vsm(row) and not is_vsm(current):
+                self.found(dict(current, ip=row['ip'], transport='vsm'), recover=False)
+                current = self.devices[row['ip']]
             run_id = row['run_id']
             current['run_id'] = run_id
             current['batch_id'] = row['batch_id']
@@ -614,6 +622,9 @@ class MainWindow(QMainWindow):
         self.job(read, completed, failed)
 
     def apply_device_info(self, info):
+        previous = next((d for d in self.devices.values() if d['sn'] == info['sn'] and is_vsm(d)), None)
+        if previous:
+            info = dict(info, ip=previous['ip'], transport='vsm')
         self.found(dict(info, identity_source='serial_id', discovery_note='身份已读取'))
         entry = self.devices[info['ip']]
         entry['hardware_text'] = info['chip'] + ' / ' + info['kernel']
@@ -657,6 +668,8 @@ class MainWindow(QMainWindow):
             self.set_account(None)
 
     def switch_account(self):
+        if not self.can_switch_account():
+            return
         dialog = LoginDialog(self)
         if self.account is not None:
             dialog.username.setText(self.account)
@@ -665,6 +678,8 @@ class MainWindow(QMainWindow):
             self.set_account(dialog.account)
 
     def set_account(self, account):
+        if not self.can_switch_account():
+            return
         self.session_version += 1
         self.account = account
         self.quality_mode = account is not None
@@ -726,6 +741,19 @@ class MainWindow(QMainWindow):
                 self.error(exc)
         self.log('已切换为' + mode)
         self.load_history()
+
+    def can_switch_account(self):
+        blockers = self.service.account_switch_blockers()
+        if (self.scanning or self.probing
+                or not self.manual_button.isEnabled()):
+            blockers.append(('设备连接/发现', '处理中'))
+        if not blockers:
+            return True
+        details = '\n'.join('%s：%s' % (sn, STATES.get(state, state)) for sn, state in blockers[:8])
+        QMessageBox.information(self, '暂不能切换账号',
+            '所有执行中的任务均处于“老化中”或“等待重连”，或没有任务执行时，允许切换账号。\n'
+            '环境部署、预检查、等待确认、停止及收尾期间请等待操作完成。\n\n' + details)
+        return False
 
     def reload_plan(self):
         self.plan_valid = False
@@ -1021,7 +1049,7 @@ class MainWindow(QMainWindow):
             self.statistics.setText('读取历史失败：' + str(exc))
             if self.restore_devices_pending:
                 self.history_retry = time.monotonic() + 10
-        self.job(self.repository.runs, complete, failed)
+        self.job(lambda: report_rows(self.repository), complete, failed)
 
     def restore_history_devices(self, rows):
         """恢复云端 VSM 手动添加的活动设备；局域网设备必须由本机重新扫描发现。"""

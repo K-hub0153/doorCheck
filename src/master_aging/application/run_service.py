@@ -125,6 +125,17 @@ class RunService:
                     for run_id, value in self.active.items()
                     if can_access_owner(self.run_accounts.get(run_id), account)]
 
+    def account_switch_blockers(self):
+        """检查本机所有后台任务，包含其他账号仍在执行的任务。"""
+        with self._lock:
+            blocked = []
+            for control in self.active.values():
+                status = control['status'] or control.get('initial_status') or {}
+                if (status.get('state') not in ('RUNNING', 'RECONNECTING') or status.get('stop_pending')
+                        or control['stop'].is_set()):
+                    blocked.append((control['device']['sn'], status.get('state', 'PREFLIGHT')))
+            return blocked
+
     def recover_device(self, device, account=None):
         """扫描或手动添加后，仅接回该 SN 的原任务，不创建新批次。"""
         if device.get('identity_source') in ('hostname', 'unverified'):
@@ -151,6 +162,11 @@ class RunService:
         if not row or row['sync_complete']:
             raise ValueError('运行已结束或不存在')
         require_access(row, account)
+        if is_vsm(row):
+            from ..adapters.vsm import manual_device
+            if device is not None and device['sn'] != row['sn']:
+                raise ValueError('恢复设备的 SN 与原运行不一致')
+            device = manual_device(row['sn'])
         if device is not None:
             device = deepcopy(device)
             if device['sn'] != row['sn']:

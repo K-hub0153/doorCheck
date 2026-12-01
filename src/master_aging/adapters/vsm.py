@@ -1,7 +1,6 @@
 """macOS 本地 VSM 交互通道；复用 SSHTransport 的部署和日志采集流程。"""
 import base64
 import errno
-import hashlib
 import json
 import os
 import platform
@@ -116,8 +115,8 @@ def check_environment():
 
 def manual_device(sn):
     # 兼容现有 varchar(45) 地址列；完整 SN 独立保存，长 SN 使用稳定地址标识。
-    address = sn if len(sn) <= 41 else hashlib.sha256(sn.encode()).hexdigest()[:32]
-    return {'ip': 'vsm:' + address, 'sn': sn, 'transport': 'vsm', 'identity_source': 'serial_id',
+    from ..domain.connection import vsm_address
+    return {'ip': vsm_address(sn), 'sn': sn, 'transport': 'vsm', 'identity_source': 'serial_id',
             'discovery_note': 'VSM 已连接 · root 权限已确认', 'model': 'MASTER'}
 
 
