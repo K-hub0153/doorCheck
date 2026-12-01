@@ -33,6 +33,7 @@ from .discovery_dialogs import DeviceSelectionDialog, InterfaceDialog
 from .manual_device_dialog import ManualDeviceDialog
 from .log_view import LogView
 from .styles import STYLE, STATES, status_color
+from ..domain.progress import storage_wait_text
 
 
 class MainWindow(QMainWindow):
@@ -939,6 +940,8 @@ class MainWindow(QMainWindow):
             suffix = ''
             if value['pending']:
                 suffix = '，当前轮已中断' if storage.get('result') is not None else '，当前轮读写校验中'
+            elif storage.get('result') is None:
+                suffix = '，' + storage_wait_text(storage, value)
             if storage.get('result'):
                 suffix += '，' + storage['result']
                 if value.get('cleanup'):

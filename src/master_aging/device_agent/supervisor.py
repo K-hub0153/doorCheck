@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,19 @@ from ..domain.policies import validate_plan
 from . import collectors, lte, recovery, runners
 
 ROOT = Path('/var/tmp/master-aging')
+
+
+def log_size_bytes(directory):
+    """统计当前存在的普通文件；原子替换/清理可能使枚举到的文件消失。"""
+    size = 0
+    for path in directory.rglob('*'):
+        try:
+            entry = path.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(entry.st_mode):
+            size += entry.st_size
+    return size
 
 
 def state_locked(method):
@@ -243,7 +257,7 @@ class Supervisor:
                     if free < self.plan['min_free_space_mib']:
                         raise RuntimeError('目录 %s 剩余空间 %.1f MiB，低于保护线 %s MiB' %
                                            (path, free, self.plan['min_free_space_mib']))
-                size = sum(p.stat().st_size for p in self.directory.rglob('*') if p.is_file())
+                size = log_size_bytes(self.directory)
                 if size > self.plan['max_log_mib'] * 2**20:
                     raise RuntimeError('设备日志 %.1f MiB，超过上限 %s MiB' %
                                        (size / 2**20, self.plan['max_log_mib']))

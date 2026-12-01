@@ -1,8 +1,12 @@
 """独立设备卡片：勾选用于批量操作，点击卡片用于查看详情。"""
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from datetime import datetime, timezone
+
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QScrollArea, QToolButton,
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QProgressBar, QScrollArea, QToolButton,
                              QVBoxLayout, QWidget)
+from ..domain.progress import aging_progress
+from ..domain.time_display import china_time
 from .styles import STATES, status_color
 
 
@@ -78,12 +82,27 @@ class DeviceCard(QFrame):
         self.hardware = QLabel()
         self.storage = QLabel()
         self.status = QLabel('待配置')
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setFormat('老化进度 %p%')
+        self.progress_bar.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.progress_bar.hide()
+        self.freshness = QLabel()
+        self.freshness.setObjectName('muted')
+        self.freshness.setTextFormat(Qt.PlainText)
+        self.freshness.setWordWrap(True)
+        self.freshness.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.freshness.hide()
+        self.run_status = {}
         self.live = QLabel('')
         for label in (self.address, self.hardware, self.storage, self.status, self.live):
             label.setTextFormat(Qt.PlainText)
             label.setWordWrap(True)
             label.setAttribute(Qt.WA_TransparentForMouseEvents)
             layout.addWidget(label)
+            if label is self.status:
+                layout.addWidget(self.progress_bar)
+                layout.addWidget(self.freshness)
         self.sn.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.address.setObjectName('muted')
         self.storage.setObjectName('muted')
@@ -112,12 +131,16 @@ class DeviceCard(QFrame):
         self.storage.setText(device.get('storage_text') or device.get('disk_model') or '内存 / 存储待读取')
         if not device.get('run_id'):
             self.status.setText(device.get('discovery_note') or '待配置')
+            self.progress_bar.hide()
+            self.freshness.hide()
+            self.run_status = {}
 
     def copy_sn(self):
         QApplication.clipboard().setText(self.serial_number)
         self.copied.emit(self.serial_number)
 
     def update_status(self, status, live='', confirmation_pending=False):
+        self.run_status = status
         state, result = status['state'], status.get('result')
         label = STATES.get(state, state)
         if confirmation_pending and state in ('RUNNING', 'WAIT_OPERATOR') and not result:
@@ -126,6 +149,30 @@ class DeviceCard(QFrame):
         self.status.setStyleSheet('color:%s;font-weight:bold' % status_color(result or state))
         self.status.setToolTip(status.get('local_log_error') or status.get('error') or status.get('connection_error') or status.get('safety_stop') or status.get('environment_message') or '')
         self.live.setText(live)
+        percent, detail = aging_progress(status)
+        self.progress_bar.setVisible(percent is not None)
+        if percent is not None:
+            self.progress_bar.setValue(percent)
+            self.progress_bar.setToolTip(detail + '\n进度以设备回传为准，等待确认或断线时保留最近值；100% 表示全部通过。')
+        self.update_freshness()
+
+    def update_freshness(self):
+        status = self.run_status
+        stamp = (status.get('latest') or {}).get('sample_utc') or status.get('updated_at')
+        self.freshness.setVisible(bool(stamp) and status.get('state') not in ('FINISHED', 'BLOCKED'))
+        if not stamp:
+            return
+        try:
+            moment = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            stale = (datetime.now(timezone.utc) - moment).total_seconds() > 600
+        except (AttributeError, TypeError, ValueError):
+            stale = False
+        prefix = '数据未更新 · 最近采样：' if stale else '最近采样：'
+        self.freshness.setText(prefix + str(china_time(stamp)))
+        self.freshness.setStyleSheet('color:#b26a00' if stale else '')
+        self.freshness.setToolTip('超过 10 分钟未收到新采样会提示数据未更新；请检查连接或恢复补采。')
 
     def set_active(self, active):
         self.setProperty('active', active)
@@ -160,6 +207,13 @@ class DeviceListPanel(QScrollArea):
         self.cards_layout.addWidget(self.empty)
         self.cards_layout.addStretch()
         self.setWidget(content)
+        self.freshness_timer = QTimer(self)
+        self.freshness_timer.timeout.connect(self.update_freshness)
+        self.freshness_timer.start(10000)
+
+    def update_freshness(self):
+        for card in self.cards.values():
+            card.update_freshness()
 
     def upsert(self, device):
         ip = device['ip']
