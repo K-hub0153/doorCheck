@@ -1024,16 +1024,14 @@ class MainWindow(QMainWindow):
         self.job(self.repository.runs, complete, failed)
 
     def restore_history_devices(self, rows):
-        """仅恢复各 SN 最新一次尚未结束的任务；历史结果留在历史记录页。"""
+        """恢复云端 VSM 手动添加的活动设备；局域网设备必须由本机重新扫描发现。"""
         known = {device['sn'] for device in self.devices.values()}
         restored = []
-        for row in rows:  # Repository 按创建时间倒序；同一 SN 只显示最近一次。
+        for row in rows:  # Repository 按创建时间倒序；同一 SN 只检查最新记录。
             if row['sn'] in known:
                 continue
             known.add(row['sn'])
-            # 先记录最新一次，再筛选状态；不能把更早残留的“老化中”任务翻出来。
-            # sync_complete 仅表示日志/附件是否补齐，不能据此把已结束任务恢复成设备卡片。
-            if row['state'] in ('FINISHED', 'BLOCKED'):
+            if not is_vsm(row) or row['state'] in ('FINISHED', 'BLOCKED'):
                 continue
             status = json.loads(row['status'])
             status.setdefault('state', row['state'])
@@ -1041,26 +1039,19 @@ class MainWindow(QMainWindow):
             if status['state'] in ('FINISHED', 'BLOCKED'):
                 continue
             device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'], 'batch_id': row['batch_id'],
-                      'identity_source': 'serial_id', 'discovery_note': '云端原运行记录'}
-            if is_vsm(device):
-                device['transport'] = 'vsm'
-            # 已恢复的本机活动任务优先，历史旧地址不能替换另一个 SN 的卡片。
-            if device['ip'] in self.devices and self.devices[device['ip']]['sn'] != device['sn']:
-                continue
+                      'identity_source': 'serial_id', 'discovery_note': 'VSM 手动添加的原运行'}
+            device['transport'] = 'vsm'
             self.found(device, recover=False)
             self.run_devices[row['run_id']] = device['ip']
             self.statuses[row['run_id']] = status
             self.metrics.update_status(row['run_id'], status)
             self.update_device_card(row['run_id'])
-            # admin 用于查看全部账号的数据；不要在登录时自动接管所有账号的 VSM 连接。
-            # 管理员仍可在历史记录中选中运行后手动「恢复补采」。
-            auto_recover = self.account != ADMIN_ACCOUNT
-            if auto_recover:
+            # 管理员可以查看活动卡片，但仍需在历史记录中手动接回连接。
+            if self.account != ADMIN_ACCOUNT:
                 restored.append(device)
         if self.device_list.current_ip is not None:
             self.show_details(self.device_list.current_ip)
         self.update_selection_count()
-        # 先展示云端进度，再异步连接；离线设备仍显示原任务并沿用重连机制。
         for device in restored:
             self.recover_device(device)
 
