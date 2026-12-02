@@ -665,10 +665,12 @@ class MainWindow(QMainWindow):
         if self.account is None:
             self.switch_account()
         else:
+            if not self.confirm_account_switch():
+                return
             self.set_account(None)
 
     def switch_account(self):
-        if not self.can_switch_account():
+        if not self.confirm_account_switch():
             return
         dialog = LoginDialog(self)
         if self.account is not None:
@@ -678,8 +680,6 @@ class MainWindow(QMainWindow):
             self.set_account(dialog.account)
 
     def set_account(self, account):
-        if not self.can_switch_account():
-            return
         self.session_version += 1
         self.account = account
         self.quality_mode = account is not None
@@ -742,7 +742,7 @@ class MainWindow(QMainWindow):
         self.log('已切换为' + mode)
         self.load_history()
 
-    def can_switch_account(self):
+    def confirm_account_switch(self):
         blockers = self.service.account_switch_blockers()
         if (self.scanning or self.probing
                 or not self.manual_button.isEnabled()):
@@ -750,10 +750,14 @@ class MainWindow(QMainWindow):
         if not blockers:
             return True
         details = '\n'.join('%s：%s' % (sn, STATES.get(state, state)) for sn, state in blockers[:8])
-        QMessageBox.information(self, '暂不能切换账号',
-            '所有执行中的任务均处于“老化中”或“等待重连”，或没有任务执行时，允许切换账号。\n'
-            '环境部署、预检查、等待确认、停止及收尾期间请等待操作完成。\n\n' + details)
-        return False
+        dialog = QMessageBox(QMessageBox.Warning, '操作仍在进行',
+            '以下任务或设备操作仍在进行：\n\n' + details +
+            '\n\n继续切换账号后，这些后台任务会继续运行。是否继续？',
+            QMessageBox.Yes | QMessageBox.Cancel, self)
+        dialog.button(QMessageBox.Yes).setText('确认继续')
+        dialog.button(QMessageBox.Cancel).setText('取消')
+        answer = dialog.exec_()
+        return answer == QMessageBox.Yes
 
     def reload_plan(self):
         self.plan_valid = False
