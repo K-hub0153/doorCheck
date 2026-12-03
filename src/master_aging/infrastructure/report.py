@@ -10,7 +10,7 @@ import threading
 from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import quote
-from ..domain.models import ITEMS
+from ..domain.models import ITEM_LABELS as ITEMS
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import GENERIC_MONITOR_REASON, LTE_SCOPE, item_reason, item_scope
 from ..domain.time_display import china_time
@@ -35,7 +35,8 @@ RESULT_LABELS = {'PASS': '通过', 'FAIL': '失败', 'INCOMPLETE': '未完成', 
                  'BLOCKED': '预检未通过', 'NOT_APPLICABLE': '不适用'}
 STATE_LABELS = {'RUNNING': '开始老化', 'PREFLIGHT': '开始预检', 'WAIT_OPERATOR': '等待电源确认',
                 'WAIT_CURRENT': '等待充放电电流', 'FINISHED': '老化结束', 'STOPPING': '正在停止',
-                'SAFETY_STOP': '保护停止', 'RECONNECTING': '等待设备重连', 'BLOCKED': '预检未通过'}
+                'SAFETY_STOP': '保护停止', 'RECONNECTING': '等待设备重连',
+                'CONFIG_MISMATCH': '配置校验失败', 'BLOCKED': '预检未通过'}
 
 _REPORT_LOCK = threading.RLock()
 
@@ -76,9 +77,9 @@ def event_summary(record):
     if kind == 'operator':
         return '电池', phase + '电源已确认', data.get('reason') or '开始检测实际电流，连续达标后计时'
     if kind == 'write_reservation':
-        return 'SSD/eMMC', '预留写入预算', '%s · 第 %s 轮 · %s 字节' % (data.get('target', ''), data.get('round', ''), data.get('bytes', ''))
+        return item or 'SSD/eMMC', '预留写入预算', '%s · 第 %s 轮 · %s 字节' % (data.get('target', ''), data.get('round', ''), data.get('bytes', ''))
     if kind == 'storage':
-        return 'SSD/eMMC', '写入与读取校验完成', '%s · 第 %s 轮 · 写入 %s 字节，校验 %s 字节' % (
+        return item or 'SSD/eMMC', '写入与读取校验完成', '%s · 第 %s 轮 · 写入 %s 字节，校验 %s 字节' % (
             data.get('target', ''), data.get('round', ''), data.get('written_bytes', ''), data.get('verified_bytes', ''))
     if data.get('error'):
         return item or '整机', '执行异常', data['error']

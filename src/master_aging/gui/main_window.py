@@ -15,7 +15,7 @@ from ..adapters.discovery import Discovery
 from ..adapters.transport import create_transport, is_vsm
 from ..adapters.vsm import check_environment, check_platform, manual_device
 from ..application.run_service import RunService
-from ..domain.models import ITEMS
+from ..domain.models import ITEM_LABELS as ITEMS, STORAGE_KEYS
 from ..domain.policies import planned_seconds, validate_plan
 from ..domain.time_display import china_time
 from ..infrastructure.config import load_config
@@ -951,7 +951,7 @@ class MainWindow(QMainWindow):
         temperature = ('%.1f℃' % max(temps)) if temps else '温度未采到'
         busy = latest.get('cpu', {}).get('busy_pct')
         busy_text = ('%.1f%%' % busy) if busy is not None else '未采到'
-        live = reason if status['state'] in ('DEPLOYING', 'READY', 'RECONNECTING') else 'CPU %s · %s\n%s' % (busy_text, temperature, remaining)
+        live = reason if status['state'] in ('DEPLOYING', 'READY', 'RECONNECTING', 'CONFIG_MISMATCH') else 'CPU %s · %s\n%s' % (busy_text, temperature, remaining)
         if status.get('interruption'):
             live += '\n' + status['interruption']['reason']
         for key, item in status.get('items', {}).items():
@@ -966,22 +966,23 @@ class MainWindow(QMainWindow):
         hint = self.battery_hint(status, pending)
         if hint:
             live += '\n' + hint
-        storage = status.get('items', {}).get('storage', {})
-        progress = storage.get('storage_progress', {})
-        for value in progress.values():
-            suffix = ''
-            if value['pending']:
-                suffix = '，当前轮已中断' if storage.get('result') is not None else '，当前轮读写校验中'
-            elif storage.get('result') is None:
-                suffix = '，' + storage_wait_text(storage, value)
-            if storage.get('result'):
-                suffix += '，' + storage['result']
-                if value.get('cleanup'):
-                    suffix += '，进程' + ('已回收' if value['cleanup'].get('confirmed') else '回收未确认')
-                if value.get('file_cleanup'):
-                    suffix += '，临时文件' + ('已清理' if value['file_cleanup'].get('removed') else '未清理')
-            live += '\nSSD/eMMC %s：已完成 %s/%s 轮%s' % (value['directory'], value['completed_rounds'],
-                      value['planned_rounds'], suffix)
+        for key in STORAGE_KEYS:
+            storage = status.get('items', {}).get(key, {})
+            progress = storage.get('storage_progress', {})
+            for value in progress.values():
+                suffix = ''
+                if value['pending']:
+                    suffix = '，当前轮已中断' if storage.get('result') is not None else '，当前轮读写校验中'
+                elif storage.get('result') is None:
+                    suffix = '，' + storage_wait_text(storage, value)
+                if storage.get('result'):
+                    suffix += '，' + storage['result']
+                    if value.get('cleanup'):
+                        suffix += '，进程' + ('已回收' if value['cleanup'].get('confirmed') else '回收未确认')
+                    if value.get('file_cleanup'):
+                        suffix += '，临时文件' + ('已清理' if value['file_cleanup'].get('removed') else '未清理')
+                live += '\n%s %s：已完成 %s/%s 轮%s' % (ITEMS[key], value['directory'], value['completed_rounds'],
+                          value['planned_rounds'], suffix)
         self.device_list.cards[ip].update_status(status, live, confirmation_pending=pending)
 
     def show_details(self, ip=None):

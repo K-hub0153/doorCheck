@@ -9,7 +9,7 @@ import time
 from ..adapters.transport import create_transport, is_vsm
 from ..adapters.vsm import VSMUnavailable
 from ..adapters.environment import DeploymentCancelled
-from ..domain.models import digest, new_id, utc_now
+from ..domain.models import config_digest, config_matches, new_id, utc_now
 from ..domain.interruption import finish_interrupted
 from ..domain.policies import validate_plan
 from ..infrastructure.repository import StorageUnavailable, RunOwned
@@ -80,7 +80,7 @@ class RunService:
             if account is not None:
                 snapshot['_access'] = {'account': account, 'mode': 'quality'}
             snapshot['software_version'] = '1.0.0'
-            snapshot['config_hash'] = digest(plan)
+            snapshot['config_hash'] = config_digest(snapshot)
             entries.append((new_id(), device, snapshot))
         # 数据库中整批提交成功后才允许部署设备。
         self.repository.create_batch(batch_id, entries)
@@ -498,7 +498,7 @@ class RunService:
                                 raise DeploymentCancelled('环境准备期间已取消，未启动老化负载')
                             request = {'run_id': run_id, 'device': dict(device, fingerprint=info['fingerprint']), 'plan': plan}
                             manifest = {'run_id': run_id, 'device': info,
-                                'created_at': utc_now(), 'config_hash': digest(plan), 'agent_sha256': transport.agent.rsplit('-', 1)[-1][:-4]}
+                                'created_at': utc_now(), 'config_hash': config_digest(plan), 'config_hash_version': 2, 'agent_sha256': transport.agent.rsplit('-', 1)[-1][:-4]}
                             self.local_logs.metadata(run_id, 'manifest.json', manifest)
                             self.local_logs.metadata(run_id, 'config_snapshot.json', plan)
                             self.repository.save_manifest(run_id, manifest)
@@ -514,8 +514,14 @@ class RunService:
                     status = remote_status if remote_status is not None else transport.action('status', run_id)
                     if status.get('run_id') != run_id:
                         raise ValueError('设备状态运行身份不匹配')
-                    if status.get('config_hash') and status['config_hash'] != digest(plan):
-                        raise ValueError('设备配置快照摘要与数据库不一致')
+                    if (control['stop'].is_set() and not stop_sent
+                            and status['state'] not in ('FINISHED', 'BLOCKED', 'MISSING', 'CORRUPT')
+                            and status.get('agent_alive') is not False):
+                        transport.action('stop', run_id)
+                        stop_sent = True
+                    # 初始化窗口及状态丢失时可能暂时没有摘要，沿用后续存活/中断核验。
+                    if status.get('config_hash') and not config_matches(plan, status):
+                        raise ConfigurationMismatch('设备配置快照摘要与数据库不一致，自动恢复已暂停；请核对原运行配置')
                     current_boot = status.get('current_boot_id') or current_boot
                     original_boot = last_status.get('boot_id') or last_status.get('hardware', {}).get('boot_id') or status.get('boot_id')
                     rebooted = bool(original_boot and current_boot and original_boot != current_boot)
@@ -532,9 +538,6 @@ class RunService:
                     if (not terminal and original_boot and status.get('boot_id')
                             and status['boot_id'] != original_boot):
                         raise ValueError('状态 boot_id 不一致')
-                    if control['stop'].is_set() and not stop_sent:
-                        transport.action('stop', run_id)
-                        stop_sent = True
                     while not control['stop'].is_set() and not control['commands'].empty():
                         confirmation = control['commands'].get_nowait()
                         try:
@@ -622,6 +625,11 @@ class RunService:
                     if transport:
                         transport.close()
                         transport = None
+                except ConfigurationMismatch as exc:
+                    last_status.update(state='CONFIG_MISMATCH', error=str(exc), reconnect_paused=True,
+                                       cleanup_confirmed=False, stop_pending=control['stop'].is_set())
+                    self._store(run_id, last_status)
+                    return
                 except ValueError as exc:
                     if validated_status and validated_status['state'] in ('FINISHED', 'BLOCKED'):
                         last_status = validated_status
@@ -703,3 +711,7 @@ class RunService:
 
 class LocalLogUnavailable(RuntimeError):
     """本地磁盘不可写时保留设备日志，重试成功前不宣称日志补采完成。"""
+
+
+class ConfigurationMismatch(ValueError):
+    """配置证据不一致，暂停本机恢复，保留设备原结论。"""

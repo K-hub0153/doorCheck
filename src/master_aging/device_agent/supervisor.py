@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from ..domain.models import conclusion, digest, utc_now
+from ..domain.models import conclusion, config_digest, utc_now, STORAGE_KEYS, storage_configs
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import lte_scope, monitor_reason
 from ..domain.policies import validate_plan
@@ -116,7 +116,8 @@ def preflight(plan, expected, emit=None, current_run_id=None):
     if items['ddr']['enabled']:
         info['ddr_allocation'] = ddr_allocation(info['memory'], items['ddr'])
         info['ddr_bytes'] = info['ddr_allocation']['bytes']
-    if items['storage']['enabled']:
+    storage_plans = storage_configs(plan)
+    if storage_plans:
         if not info['tools']['fio'] or not collectors.command(['fio', '--version']).startswith('fio-'):
             raise ValueError('设备缺少真正的 fio 工具')
         info['tool_versions']['fio'] = collectors.command(['fio', '--version'])
@@ -124,18 +125,26 @@ def preflight(plan, expected, emit=None, current_run_id=None):
             info['journal_storage'] = collectors.storage_target(str(ROOT), info['disks'], allow_overlay=True)
         except (OSError, ValueError, RuntimeError) as exc:
             raise ValueError('老化日志目录 %s 无法核验实际落盘位置: %s' % (ROOT, exc)) from exc
-        info['storage_targets'] = [collectors.storage_target(d, info['disks']) for d in items['storage']['targets']]
+        info['storage_targets'] = []
+        for key, cfg in storage_plans.items():
+            for directory in cfg['targets']:
+                target = collectors.storage_target(directory, info['disks'])
+                if key != 'storage' and target.get('media_type') != key:
+                    raise ValueError('%s 目标 %s 实际为 %s（%s），拒绝测试错误介质' %
+                                     (key, directory, target.get('media_type', 'unknown'), target['name']))
+                info['storage_targets'].append(dict(target, item=key))
         identities = [v['identity'] for v in info['storage_targets']]
         if len(set(identities)) != len(identities):
-            raise ValueError('同一物理盘不能重复分配多个独立预算')
-        required = items['storage']['chunk_mib'] * 2**20 + plan['min_free_space_mib'] * 2**20
+            raise ValueError('同一物理盘不能重复分配给多个目录或存储项目')
         for target in info['storage_targets']:
+            cfg = items[target['item']]
+            required = (cfg['chunk_mib'] + plan['min_free_space_mib']) * 2**20
             if target['free_bytes'] < required:
                 raise ValueError('存储目录 %s 剩余 %.1f MiB，至少需要 %.1f MiB（单轮写入加保护预留）' %
                                  (target['directory'], target['free_bytes'] / 2**20, required / 2**20))
-        cfg = items['storage']
-        total_plan = (cfg['rounds'] * cfg['chunk_mib'] + cfg['log_reserve_mib'] + cfg['metadata_reserve_mib']) * 2**20
         for target in info['storage_targets']:
+            cfg = items[target['item']]
+            total_plan = (cfg['rounds'] * cfg['chunk_mib'] + cfg['log_reserve_mib'] + cfg['metadata_reserve_mib']) * 2**20
             ledger = ROOT / 'write-ledger' / (target['identity'] + '.json')
             if ledger.exists():
                 data = json.loads(ledger.read_text())
@@ -193,7 +202,7 @@ class Supervisor:
                        'boot_id': collectors.read('/proc/sys/kernel/random/boot_id'),
                        'pid': os.getpid(),
                        'created_at': utc_now(), 'items': {}, 'write_ledger': {},
-                       'config_hash': digest(self.plan), 'seq': 0, 'latest': {}}
+                       'config_hash': config_digest(self.plan), 'config_hash_version': 2, 'seq': 0, 'latest': {}}
         battery = self.plan['items']['battery']
         self.battery_phases = [phase for phase in ('charge', 'discharge')
                                if battery[phase + '_duration_min'] > 0]
@@ -286,23 +295,27 @@ class Supervisor:
         self.processes.pop(name)
         return code
 
-    def storage_stop_evidence(self):
-        size = self.plan['items']['storage']['chunk_mib'] * 2**20
+    def storage_stop_evidence(self, key):
+        size = self.plan['items'][key]['chunk_mib'] * 2**20
         errors = []
         for task in self.storage.values():
+            if task['item'] != key:
+                continue
             if task['pending']:
                 task['last_fio'] = runners.fio_evidence(task['result_path'], size)
                 if task['last_fio'].get('fio_error') in (errno.EIO, errno.EILSEQ):
                     error = task['last_fio']['fio_error']
                     errors.append('%s 第 %s 轮 fio 错误: %s（errno=%s）' % (
                         task['target']['directory'], task['completed'] + 1, os.strerror(error), error))
-        self.cleanup_storage_files()
-        self.close_storage_reservations()
-        self.status['items']['storage']['storage_progress'] = self.storage_progress()
+        self.cleanup_storage_files(key)
+        self.close_storage_reservations(key)
+        self.status['items'][key]['storage_progress'] = self.storage_progress(key)
         return errors
 
-    def close_storage_reservations(self):
+    def close_storage_reservations(self, key):
         for name, task in self.storage.items():
+            if task['item'] != key:
+                continue
             ledger = self.status['write_ledger'][name]
             if not ledger.get('unresolved_bytes') or name in self.processes:
                 continue
@@ -321,10 +334,10 @@ class Supervisor:
                 ledger['resolution'] = resolution
                 task.pop('reservation_cleanup_error', None)
 
-    def cleanup_storage_files(self):
+    def cleanup_storage_files(self, key):
         """仅在进程组已确认停止、证据已读取后删除本次运行的测试文件。"""
         for name, task in self.storage.items():
-            if not task.get('file'):
+            if task['item'] != key or not task.get('file'):
                 continue
             cleanup = self.status.get('process_cleanup', {}).get(name, {})
             path = task.get('file')
@@ -344,7 +357,7 @@ class Supervisor:
                 evidence.update(removed=False, path=str(path), error=str(exc))
 
     def finish_item(self, key, result, reason):
-        if key == 'storage':
+        if key in STORAGE_KEYS:
             with self.storage_lock:
                 return self._finish_item(key, result, reason)
         if key == 'battery':
@@ -358,8 +371,8 @@ class Supervisor:
         if item.get('result') is not None:
             return
         names = [key] if key in self.processes else []
-        if key == 'storage':
-            names += [name for name in list(self.processes) if name.startswith('storage_')]
+        if key in STORAGE_KEYS:
+            names += [name for name, task in self.storage.items() if task['item'] == key and name in self.processes]
         for name in names:
             try:
                 code = self.stop_process(name)
@@ -374,9 +387,9 @@ class Supervisor:
                 if result == 'PASS':
                     result = 'INCOMPLETE'
                 reason += '；压测进程停止未确认: ' + str(exc)
-        if key == 'storage':
-            size = self.plan['items']['storage']['chunk_mib'] * 2**20
-            errors = self.storage_stop_evidence()
+        if key in STORAGE_KEYS:
+            size = self.plan['items'][key]['chunk_mib'] * 2**20
+            errors = self.storage_stop_evidence(key)
             if errors:
                 result = 'FAIL'
                 reason += '；' + '；'.join(errors)
@@ -445,11 +458,13 @@ class Supervisor:
                 item['started_monotonic'] = time.monotonic()
                 item['pid'] = self.processes[key].process.pid
                 item['argv'] = args
-            elif key == 'storage':
+            elif key in STORAGE_KEYS:
                 item['scope'] = '按设定容量逐轮写入，直接读取并校验数据；完成后持续监测至计划结束'
                 for idx, target in enumerate(self.info['storage_targets']):
-                    name = 'storage_' + str(idx)
-                    self.storage[name] = dict(target=target, completed=0, pending=False, due=self.started)
+                    if target['item'] != key:
+                        continue
+                    name = 'storage_' + (key + '_' if key != 'storage' else '') + str(idx)
+                    self.storage[name] = dict(item=key, target=target, completed=0, pending=False, due=self.started)
                     self.status['write_ledger'][name] = {'identity': target['identity'], 'target': target,
                                                        'reserved_bytes': 0, 'settled_bytes': 0, 'unresolved_bytes': 0}
                     overhead = (config['log_reserve_mib'] + config['metadata_reserve_mib']) * 2**20
@@ -472,7 +487,7 @@ class Supervisor:
 
     def reserve(self, name, size, overhead=False):
         ledger = self.status['write_ledger'][name]
-        config = self.plan['items']['storage']
+        config = self.plan['items'][self.storage[name]['item']]
         if ledger['reserved_bytes'] + size > config['write_budget_gib'] * 2**30:
             return False
         global_path = ROOT / 'write-ledger' / (ledger['identity'] + '.json')
@@ -493,47 +508,50 @@ class Supervisor:
         self.save()
         return True
 
-    def storage_progress(self):
+    def storage_progress(self, key):
         return {name: {'directory': task['target']['directory'], 'completed_rounds': task['completed'],
-                       'planned_rounds': self.plan['items']['storage']['rounds'], 'pending': task['pending'],
+                       'planned_rounds': self.plan['items'][key]['rounds'], 'pending': task['pending'],
                        'last_fio': task.get('last_fio', {}),
                        'result_file': task['result_path'].name if task.get('result_path') else None,
                        'file_cleanup': task.get('file_cleanup', {}),
                        'reservation_cleanup_error': task.get('reservation_cleanup_error'),
                        'cleanup': self.status.get('process_cleanup', {}).get(name, {})}
-                for name, task in self.storage.items()}
+                for name, task in self.storage.items() if task['item'] == key}
 
-    def storage_tick(self, now):
+    def storage_tick(self, now, key):
         with self.storage_lock:
-            item = self.status['items'].get('storage')
+            item = self.status['items'].get(key)
             if not item or item['result'] is not None:
                 return
             previous = item.get('storage_progress')
             try:
-                self._storage_tick(now)
+                self._storage_tick(now, key)
             finally:
-                item['storage_progress'] = self.storage_progress()
+                item['storage_progress'] = self.storage_progress(key)
                 if item['storage_progress'] != previous or item['result'] is not None:
                     self.save()
 
     def storage_loop(self):
         while not self.guard_stop.is_set():
-            try:
-                self.storage_tick(time.monotonic())
-            except Exception as exc:
-                self.finish_item('storage', 'INCOMPLETE', '存储调度异常: ' + str(exc))
-                self.save()
-                return
-            if self.status['items']['storage']['result'] is not None or self.guard_stop.wait(0.2):
+            for key in storage_configs(self.plan):
+                try:
+                    self.storage_tick(time.monotonic(), key)
+                except Exception as exc:
+                    self.finish_item(key, 'INCOMPLETE', '存储调度异常: ' + str(exc))
+                    self.save()
+            if (all(self.status['items'][key]['result'] is not None for key in storage_configs(self.plan))
+                    or self.guard_stop.wait(0.2)):
                 return
 
-    def _storage_tick(self, now):
-        item = self.status['items'].get('storage')
+    def _storage_tick(self, now, key):
+        item = self.status['items'].get(key)
         if not item or item['result'] is not None:
             return
-        config = self.plan['items']['storage']
+        config = self.plan['items'][key]
         size = config['chunk_mib'] * 2**20
         for name, task in self.storage.items():
+            if task['item'] != key:
+                continue
             ledger = self.status['write_ledger'][name]
             if task['pending']:
                 process = self.processes[name]
@@ -542,14 +560,14 @@ class Supervisor:
                     task['last_fio'] = runners.fio_evidence(task['result_path'], size)
                     if code:
                         detail = runners.process_diagnostics(self.directory, name)
-                        self.finish_item('storage', 'FAIL', '%s 第 %s 轮 fio 退出码 %s%s' % (
+                        self.finish_item(key, 'FAIL', '%s 第 %s 轮 fio 退出码 %s%s' % (
                             task['target']['directory'], task['completed'] + 1, code,
                             '；' + detail if detail else ''))
                         return
                     try:
                         result = runners.fio_result(task['result_path'], size)
                     except Exception as exc:
-                        self.finish_item('storage', 'FAIL', '%s 第 %s 轮 fio 校验结果异常: %s' % (
+                        self.finish_item(key, 'FAIL', '%s 第 %s 轮 fio 校验结果异常: %s' % (
                             task['target']['directory'], task['completed'] + 1, exc))
                         return
                     ledger['settled_bytes'] += result['written_bytes']
@@ -560,7 +578,7 @@ class Supervisor:
                     atomic_json(global_path, total)
                     task['completed'] += 1
                     task['pending'] = False
-                    self.emit('storage', dict(target=name, round=task['completed'], **result))
+                    self.emit('storage', dict(item=key, target=name, round=task['completed'], **result))
                     # 只删除本 run_id 创建的文件。
                     if task['file'].exists():
                         task['file'].unlink()
@@ -576,7 +594,7 @@ class Supervisor:
             if now < due:
                 continue
             if not self.reserve(name, size):
-                self.finish_item('storage', 'INCOMPLETE', '%s 第 %s 轮写入预算不足: 本轮需 %s MiB，'
+                self.finish_item(key, 'INCOMPLETE', '%s 第 %s 轮写入预算不足: 本轮需 %s MiB，'
                                      '本次已预留 %.1f MiB，上限 %.1f MiB；累计已预留 %s MiB，累计上限 %s GiB' % (
                                      task['target']['directory'], task['completed'] + 1, config['chunk_mib'],
                                      ledger['reserved_bytes'] / 2**20, config['write_budget_gib'] * 1024,
@@ -585,11 +603,11 @@ class Supervisor:
                                      config.get('cumulative_write_budget_gib', '未设置')))
                 return
             # 每轮预留必须先落盘。重连仅补采，禁止启动同 run_id 或重发写入批次。
-            self.emit('write_reservation', dict(target=name, bytes=size, round=task['completed'] + 1))
+            self.emit('write_reservation', dict(item=key, target=name, bytes=size, round=task['completed'] + 1))
             # 账本与事件落盘也可能耗时，启动前再次检查，不能越过截止时间补跑。
             if time.monotonic() - item['started_monotonic'] >= item['planned_s']:
                 item['effective_s'] = item['planned_s']
-                self.finish_item('storage', 'INCOMPLETE', '写入预留落盘后已到时，未启动新轮；保留未决预留量')
+                self.finish_item(key, 'INCOMPLETE', '写入预留落盘后已到时，未启动新轮；保留未决预留量')
                 return
             if self.guard_stop.is_set() or self.safety_reason or (self.directory / 'stop.json').exists():
                 return
@@ -607,8 +625,9 @@ class Supervisor:
         elapsed = time.monotonic() - item['started_monotonic']
         item['effective_s'] = min(elapsed, item['planned_s'])
         if elapsed >= item['planned_s']:
-            unfinished = any(t['pending'] or t['completed'] < config['rounds'] for t in self.storage.values())
-            self.finish_item('storage', 'INCOMPLETE' if unfinished else 'PASS',
+            unfinished = any(t['pending'] or t['completed'] < config['rounds']
+                             for t in self.storage.values() if t['item'] == key)
+            self.finish_item(key, 'INCOMPLETE' if unfinished else 'PASS',
                              '到时仍有未完成的写入校验轮次' if unfinished else '有效时长达标，所有写入与读取校验轮次完成')
 
     @state_locked
@@ -809,7 +828,7 @@ class Supervisor:
                 continue
             cfg = self.plan['items'][key]
             elapsed = now - item['started_monotonic']
-            if key not in ('battery', 'storage'):
+            if key not in ('battery',) + STORAGE_KEYS:
                 item['effective_s'] = min(elapsed, item['planned_s'])
             if key in ('cpu', 'ddr'):
                 if key == 'cpu':
@@ -893,7 +912,7 @@ class Supervisor:
                 self.emit('metric', data)
                 self.status['latest'] = data
                 return
-            if key not in ('battery', 'storage') and item['result'] is None and elapsed >= item['planned_s']:
+            if key not in ('battery',) + STORAGE_KEYS and item['result'] is None and elapsed >= item['planned_s']:
                 self.finish_item(key, 'PASS', '有效时长达标，校验/监测无错误')
         self.last_sample = time.monotonic()
         self.status['latest'] = data
@@ -922,7 +941,7 @@ class Supervisor:
             self.save()
             self.control_thread = threading.Thread(target=self.control_loop, daemon=True)
             self.control_thread.start()
-            if self.plan['items']['storage']['enabled']:
+            if storage_configs(self.plan):
                 self.storage_thread = threading.Thread(target=self.storage_loop, daemon=True)
                 self.storage_thread.start()
             while any(i['result'] is None for i in self.status['items'].values()):
@@ -962,24 +981,28 @@ class Supervisor:
                     self.collector.close()
                 except Exception as exc:
                     cleanup_errors.append('内核采集器关闭失败: ' + str(exc))
-            storage_retried = any(name.startswith('storage_') for name in self.processes)
+            storage_retried = {task['item'] for name, task in self.storage.items() if name in self.processes}
             for name in list(self.processes):
                 try:
                     self.stop_process(name)
                 except Exception as exc:
                     cleanup_errors.append(name + ': ' + str(exc))
-            storage_errors = self.storage_stop_evidence() if self.storage else []
-            if storage_retried:
-                # 首次回收失败时结果可能尚未落盘，最终重试后重新分析并刷新证据。
-                item = self.status['items']['storage']
+            for key in storage_configs(self.plan):
+                if key not in self.status['items']:
+                    continue
+                storage_errors = self.storage_stop_evidence(key)
+                if key not in storage_retried:
+                    continue
+                # 重试清理只更新相应介质的结果和证据。
+                item = self.status['items'][key]
                 if storage_errors:
                     item['result'] = 'FAIL'
-                    item['stop_reason'] += '；最终回收分析：' + '；'.join(storage_errors)
+                    item['stop_reason'] = item.get('stop_reason', '') + '；最终回收分析：' + '；'.join(storage_errors)
                 confirmed = all(value.get('cleanup', {}).get('confirmed') for value in
                                 item['storage_progress'].values() if value['pending'])
-                item['stop_reason'] += '；最终重试后进程回收' + ('已确认' if confirmed else '未确认')
+                item['stop_reason'] = item.get('stop_reason', '') + '；最终重试后进程回收' + ('已确认' if confirmed else '未确认')
                 files_removed = all(task.get('file_cleanup', {}).get('removed') for task in self.storage.values()
-                                    if task.get('file'))
+                                    if task['item'] == key and task.get('file'))
                 item['stop_reason'] += '，临时文件清理' + ('已确认' if files_removed else '未确认')
             self.status['cleanup_errors'] = cleanup_errors
             self.status['cleanup_confirmed'] = not cleanup_errors

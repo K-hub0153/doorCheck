@@ -5,6 +5,7 @@ import sys
 import tempfile
 import yaml
 from ..domain.policies import validate_plan
+from ..domain.storage import storage_defaults
 
 
 def app_dir():
@@ -22,6 +23,14 @@ def normalize_config(plan):
     """迁移旧配置；历史运行快照保持原样，用于核验和补采。"""
     result = deepcopy(plan)
     result.pop('max_parallel_devices', None)
+    if result.get('schema_version') == 1 and 'storage' in result.get('items', {}):
+        # 只迁移本机下一次启动的计划；历史数据库快照绝不迁移。
+        legacy = result['items'].pop('storage')
+        result['items']['emmc'] = storage_defaults('emmc', result['max_log_mib'])
+        result['items']['ssd'] = storage_defaults('ssd', result['max_log_mib'])
+        # 旧目录无法仅凭名字判断介质，保留参数但要求保存前核对 SSD 目录。
+        result['items']['ssd'].update(legacy)
+        result['schema_version'] = 2
     for key in ('usb', 'hdmi'):
         result.get('items', {}).pop(key, None)
     environment = result.get('environment') or {}

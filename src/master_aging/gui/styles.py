@@ -49,14 +49,14 @@ QProgressBar::chunk { background: #90caf9; border-radius: 3px; }
 
 STATES = {'DISCOVERED': '待配置', 'DEPLOYING': '准备环境', 'READY': '准备就绪', 'PREFLIGHT': '预检中', 'RUNNING': '老化中',
           'WAIT_OPERATOR': '等待电源确认', 'WAIT_CURRENT': '等待充放电电流',
-          'RECONNECTING': '等待重连', 'FINISHED': '已结束',
+          'CONFIG_MISMATCH': '配置校验失败', 'RECONNECTING': '等待重连', 'FINISHED': '已结束',
           'BLOCKED': '预检未通过', 'STOPPING': '停止中'}
 
 
 def status_color(state):
     if state == 'PASS':
         return '#4caf50'
-    if state in ('FAIL', 'BLOCKED'):
+    if state in ('FAIL', 'BLOCKED', 'CONFIG_MISMATCH'):
         return '#e53935'
     if state in ('RUNNING', 'PREFLIGHT'):
         return '#2196f3'

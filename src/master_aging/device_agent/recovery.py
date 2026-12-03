@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import re
 
-from ..domain.models import utc_now
+from ..domain.models import utc_now, STORAGE_KEYS, storage_configs
 from . import collectors, runners
 
 
@@ -57,7 +57,7 @@ def prepare(root, current_run_id, plan, info, emit, write_json):
             old_runs.add(run_id)
             ledgers[path.stem] = data
 
-    directories = set(plan['items']['storage']['targets']) if plan['items']['storage']['enabled'] else set()
+    directories = {directory for cfg in storage_configs(plan).values() for directory in cfg['targets']}
     requests = {}
     for run_id in sorted(old_runs):
         request_path = root / run_id / 'request.json'
@@ -66,9 +66,8 @@ def prepare(root, current_run_id, plan, info, emit, write_json):
             if request.get('run_id') != run_id:
                 raise ValueError('旧运行身份不匹配: ' + run_id)
             requests[run_id] = request
-            storage = request.get('plan', {}).get('items', {}).get('storage', {})
-            if storage.get('enabled'):
-                directories.update(storage.get('targets', []))
+            for cfg in storage_configs(request.get('plan', {})).values():
+                directories.update(cfg.get('targets', []))
 
     targets = {}
     for directory in sorted(directories):
@@ -111,9 +110,10 @@ def prepare(root, current_run_id, plan, info, emit, write_json):
         directory.mkdir(mode=0o700, exist_ok=True)
         evidence = {'run_id': run_id, 'utc': utc_now(), 'process_cleanup': processes.get(run_id, []),
                     'fio_results': {}, 'file_cleanup': [], 'reservations': {}}
-        storage = requests.get(run_id, {}).get('plan', {}).get('items', {}).get('storage', {})
-        size = storage.get('chunk_mib', 0) * 2**20
+        configs = requests.get(run_id, {}).get('plan', {}).get('items', {})
         for path in sorted(directory.glob('storage_*.json')):
+            key = next((key for key in STORAGE_KEYS if path.name.startswith('storage_' + key + '_')), 'storage')
+            size = configs.get(key, {}).get('chunk_mib', 0) * 2**20
             evidence['fio_results'][path.name] = runners.fio_evidence(path, size)
         for path, identity in files.get(run_id, []):
             # 仅删除受控物理盘目录中、准确匹配该 run_id 的文件，不递归清目录。

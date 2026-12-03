@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 sample_interval_s: 30
 max_sample_gap_s: 120
 min_free_space_mib: 2048
@@ -16,14 +16,25 @@ items:
     duration_min: 4320
     max_memory_pct: 20
     reserve_mib: 768.0
-  storage:
+  emmc:
+    enabled: false
+    duration_min: 4320
+    targets: []
+    write_budget_gib: 8.0
+    chunk_mib: 128
+    rounds: 24
+    log_reserve_mib: 1024
+    metadata_reserve_mib: 128
+    cumulative_write_budget_gib: null
+    direct: true
+  ssd:
     enabled: true
     duration_min: 4320
     targets:
     - /data
-    write_budget_gib: 24.0
-    chunk_mib: 256
-    rounds: 72
+    write_budget_gib: 440.0
+    chunk_mib: 1024
+    rounds: 432
     log_reserve_mib: 1024
     metadata_reserve_mib: 128
     cumulative_write_budget_gib: null

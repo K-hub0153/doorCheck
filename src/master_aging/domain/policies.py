@@ -2,7 +2,7 @@
 import json
 import math
 import re
-from .models import ITEMS
+from .models import ITEMS, ITEM_LABELS, STORAGE_KEYS
 from .diagnostics import lte_thresholds
 
 
@@ -18,19 +18,20 @@ def validate_plan(plan):
         json.dumps(plan, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError('计划必须为有限数值和可序列化字段: ' + str(exc))
-    if plan.get('schema_version') != 1:
+    if plan.get('schema_version') not in (1, 2):
         raise ValueError('不支持的计划版本')
     items = plan.get('items', {})
-    if set(items) != set(ITEMS) or any(not isinstance(v, dict) for v in items.values()):
-        raise ValueError('计划必须包含 CPU、DDR、SSD/eMMC、4G 和电池五个项目的配置')
+    expected = set(ITEMS) if plan['schema_version'] == 2 else {'cpu', 'ddr', 'storage', 'lte', 'battery'}
+    if set(items) != expected or any(not isinstance(v, dict) for v in items.values()):
+        raise ValueError('计划项目与版本不匹配：新版需要 CPU、DDR、eMMC、SSD、4G 和电池配置')
     if any(not isinstance(v.get('enabled'), bool) for v in items.values()):
         raise ValueError('项目 enabled 必须为布尔值')
     enabled = [k for k, v in items.items() if v.get('enabled')]
-    if not enabled or any(k not in ITEMS for k in enabled):
+    if not enabled or any(k not in expected for k in enabled):
         raise ValueError('至少选择一项已知测试项目')
     for key in enabled:
         if key != 'battery':
-            number(items[key].get('duration_min'), 1, 43200, ITEMS[key] + '分钟数', True)
+            number(items[key].get('duration_min'), 1, 43200, ITEM_LABELS[key] + '分钟数', True)
     number(plan.get('sample_interval_s'), 1, 60, '采样间隔', True)
     number(plan.get('min_free_space_mib'), 64, 1048576, '最小剩余空间 MiB', True)
     number(plan.get('max_log_mib'), 8, 4096, '日志上限 MiB', True)
@@ -44,10 +45,12 @@ def validate_plan(plan):
     if 'ddr' in enabled:
         number(items['ddr'].get('max_memory_pct'), 1, 70, 'DDR 内存比例 %')
         number(items['ddr'].get('reserve_mib'), 128, 1048576, '系统保留内存 MiB')
-    if 'storage' in enabled:
-        storage = items['storage']
+    for key in STORAGE_KEYS:
+        if key not in enabled:
+            continue
+        storage = items[key]
         if not storage.get('targets'):
-            raise ValueError('存储测试需要明确目标目录，可用英文逗号分隔多个内置盘目录')
+            raise ValueError(ITEM_LABELS[key] + ' 测试需要明确目标目录，可用英文逗号分隔多个内置盘目录')
         for target in storage['targets']:
             if not isinstance(target, str) or not target.startswith('/') or target.startswith(('/dev/', '/proc/', '/sys/')):
                 raise ValueError('存储目标必须为内置盘上的绝对目录，禁止设备节点')

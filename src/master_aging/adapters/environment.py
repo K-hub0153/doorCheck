@@ -103,7 +103,7 @@ def workload_tools(plan):
     tools = []
     if items['cpu']['enabled'] or items['ddr']['enabled']:
         tools.append('stress-ng')
-    if items['storage']['enabled']:
+    if any(items.get(key, {}).get('enabled') for key in ('storage', 'emmc', 'ssd')):
         tools.extend(('fio', 'findmnt'))
     if items['battery']['enabled']:
         tools.append('i2cget')

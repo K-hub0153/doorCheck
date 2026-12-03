@@ -71,6 +71,9 @@ def probe():
                       'serial': serial,
                       'size_bytes': int(read(path / 'size', '0')) * 512,
                       'sysfs': str(path.resolve()),
+                      'media_type': ('emmc' if name.startswith('mmcblk') and read(path / 'device/type') == 'MMC'
+                                     else 'ssd' if name.startswith(('nvme', 'sd')) and read(path / 'queue/rotational') == '0'
+                                     else 'unknown'),
                       'emmc_lifetime': read(path / 'device/life_time'),
                       'emmc_pre_eol': read(path / 'device/pre_eol_info')})
     return {'sn': sn, 'chip': chip, 'sn_chip': expected, 'arch': platform.machine(),

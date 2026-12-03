@@ -116,21 +116,25 @@ class PlanDialog(QDialog):
         self.ddr_reserve = self.decimal(plan['items']['ddr']['reserve_mib'], 128, 1048576)
         ddr_form.addRow('系统保留内存（MiB）', self.ddr_reserve)
         self.settings_note(ddr_form, '预期：内存正确性校验无错误；实际分配内存须驻留并锁页，不发生交换。')
-        storage_form = self.project_group(options, 'SSD/eMMC 读写', 'storage')
-        storage = plan['items']['storage']
-        self.storage_targets = QLineEdit(', '.join(storage.get('targets') or []))
-        self.storage_targets.setPlaceholderText('例如 /data 或 /mnt/emmc；多个目录用英文逗号分隔')
-        self.storage_budget = QDoubleSpinBox()
-        self.storage_budget.setRange(0.01, 4096)
-        self.storage_budget.setDecimals(2)
-        self.storage_budget.setValue(storage.get('write_budget_gib', 8))
-        self.storage_chunk = self.integer(storage.get('chunk_mib', 256), 1, 4096)
-        self.storage_rounds = self.integer(storage.get('rounds', 31), 1, 100000)
-        storage_form.addRow('设备上的测试目录', self.storage_targets)
-        storage_form.addRow('每盘写入上限（GiB）', self.storage_budget)
-        storage_form.addRow('每轮测试容量（MiB）', self.storage_chunk)
-        storage_form.addRow('写入轮数', self.storage_rounds)
-        self.settings_note(storage_form, '预期：完成全部写入轮数，direct I/O 读回校验一致，无 I/O 错误。')
+        self.storage_fields = {}
+        for key, label in (('emmc', 'eMMC'), ('ssd', 'SSD')):
+            storage_form = self.project_group(options, label + ' 读写', key)
+            storage = plan['items'][key]
+            targets = QLineEdit(', '.join(storage.get('targets') or []))
+            targets.setPlaceholderText('填写已挂载 eMMC 的可写目录；无此硬件请关闭本项' if key == 'emmc'
+                                       else '例如 /data；预检会核对实际介质类型')
+            budget = QDoubleSpinBox()
+            budget.setRange(0.01, 4096)
+            budget.setDecimals(2)
+            budget.setValue(storage['write_budget_gib'])
+            chunk = self.integer(storage['chunk_mib'], 1, 4096)
+            rounds = self.integer(storage['rounds'], 1, 100000)
+            storage_form.addRow('设备上的测试目录', targets)
+            storage_form.addRow('每盘写入上限（GiB）', budget)
+            storage_form.addRow('每轮测试容量（MiB）', chunk)
+            storage_form.addRow('写入轮数', rounds)
+            self.storage_fields[key] = dict(targets=targets, budget=budget, chunk=chunk, rounds=rounds)
+            self.settings_note(storage_form, '独立计时与判定；direct I/O 写入并读回校验。无对应介质请关闭本项；不会改测其他盘。')
         battery_form = self.project_group(options, '电池判定', 'battery')
         self.completion = QComboBox()
         self.completion.addItem('按设定时长完成', 'fixed_duration')
@@ -276,11 +280,12 @@ class PlanDialog(QDialog):
             plan['items']['lte']['thresholds'] = {key: widget.value() for key, widget in self.lte_fields.items()}
             plan['items']['battery'].update(stop_current_ma=self.stop_current.value(),
                 stop_confirm_samples=self.stop_samples.value(), max_read_failures=self.read_failures.value())
-            storage = plan['items']['storage']
-            storage['targets'] = [target.strip() for target in self.storage_targets.text().split(',') if target.strip()]
-            storage['write_budget_gib'] = self.storage_budget.value()
-            storage['chunk_mib'] = self.storage_chunk.value()
-            storage['rounds'] = self.storage_rounds.value()
+            for key, fields in self.storage_fields.items():
+                storage = plan['items'][key]
+                storage['targets'] = [target.strip() for target in fields['targets'].text().split(',') if target.strip()]
+                storage['write_budget_gib'] = fields['budget'].value()
+                storage['chunk_mib'] = fields['chunk'].value()
+                storage['rounds'] = fields['rounds'].value()
             protection = plan.setdefault('protection', {})
             for key, widget in self.protection_fields.items():
                 protection[key] = widget.value() if self.protection_enabled[key].isChecked() else None

@@ -1,7 +1,7 @@
 """只使用设备已记录的有效时长和校验轮数，不在断线期间推算进度。"""
 import math
 
-from .models import ITEMS
+from .models import ITEM_LABELS as ITEMS, STORAGE_KEYS
 
 
 def aging_progress(status):
@@ -17,7 +17,7 @@ def aging_progress(status):
         ratio = max(0, min(1, effective / planned))
         if item.get('result') == 'PASS':
             ratio = 1
-        elif key == 'storage':
+        elif key in STORAGE_KEYS:
             for target in item.get('storage_progress', {}).values():
                 rounds = target.get('planned_rounds', 0)
                 if rounds > 0:

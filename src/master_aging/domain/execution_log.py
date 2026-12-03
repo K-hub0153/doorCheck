@@ -1,7 +1,7 @@
 """设备端与电脑端共用的可读执行记录；原始证据仍保留在 JSONL 中。"""
 import json
 
-from .models import ITEMS
+from .models import ITEM_LABELS as ITEMS
 from .diagnostics import monitor_reason
 
 
