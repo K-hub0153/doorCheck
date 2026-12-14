@@ -36,7 +36,7 @@ _command_cache = None
 
 def check_platform():
     if platform.system() != 'Darwin':
-        raise VSMUnavailable('手动添加主控仅支持 macOS；Windows 和其他系统请使用子网扫描。')
+        raise VSMUnavailable('手动添加主控仅支持 macOS；Windows 和其他系统请使用子网扫描。', retryable=False)
 
 
 def local_command(settings=None):
@@ -121,6 +121,8 @@ def manual_device(sn):
 
 
 class VSMTransport(SSHTransport):
+    connect_attempts = 3
+
     def __init__(self, device, settings=None, progress=None):
         super().__init__(device, settings=settings, progress=progress)
         self.vsm_settings = vsm_settings()
@@ -133,7 +135,7 @@ class VSMTransport(SSHTransport):
         global _next_login
         self.close()
         args = local_command(self.vsm_settings)
-        for attempt in range(3):
+        for attempt in range(self.connect_attempts):
             self.report('等待 VSM 连接队列（连接后并行部署）')
             next_report = time.monotonic() + 30
             while not _LOGIN_LOCK.acquire(timeout=0.2):
@@ -144,11 +146,11 @@ class VSMTransport(SSHTransport):
             try:
                 self._pause(max(0, _next_login - time.monotonic()))
                 self._check_cancelled()
-                self.report('正在建立 VSM 连接（第 %s/3 次）' % (attempt + 1))
+                self.report('正在建立 VSM 连接（第 %s/%s 次）' % (attempt + 1, self.connect_attempts))
                 self._connect_once(args)
             except (VSMUnavailable, TimeoutError) as exc:
                 self.close()
-                if not getattr(exc, 'retryable', True) or attempt == 2:
+                if not getattr(exc, 'retryable', True) or attempt + 1 == self.connect_attempts:
                     raise
                 self.report('VSM 临时连接失败，稍后重试：' + str(exc))
             else:

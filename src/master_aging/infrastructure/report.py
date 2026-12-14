@@ -11,6 +11,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import quote
 from ..domain.models import ITEM_LABELS as ITEMS
+from ..domain.interruption import cloud_ended
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import GENERIC_MONITOR_REASON, LTE_SCOPE, item_reason, item_scope
 from ..domain.time_display import china_time
@@ -315,7 +316,9 @@ def render_report(repository, run_id):
     body += '<br>创建（北京时间）：' + text(local_time(row['created_at'])) + '<br>结束（北京时间）：' + text(local_time(status.get('finished_at'))) + '<br>状态：' + text(row['state']) + '<br>墙钟运行秒数：' + text(status.get('wall_s')) + '<br>数据存储：MySQL 集中存储</div>'
     if status.get('interruption'):
         evidence = status['interruption']
-        body += '<p>中断确认（北京时间）：' + text(local_time(evidence.get('detected_at'))) + '；最后记录（北京时间）：' + text(local_time(evidence.get('last_observed_at'))) + '。实际中断时刻未知，结束时间为重连后的确认时间，离线期间不计入有效时长。</p>'
+        explanation = ('云端已结束，设备端停止和清理均未确认。' if cloud_ended(status)
+                       else '实际中断时刻未知，结束时间为重连后的确认时间。')
+        body += '<p>记录结束（北京时间）：' + text(local_time(evidence.get('detected_at'))) + '，最后记录（北京时间）：' + text(local_time(evidence.get('last_observed_at'))) + '。' + explanation + '离线期间不计入有效时长。</p>'
     for key in ('error', 'connection_error', 'safety_stop', 'attachment_error', 'evidence_error', 'report_error'):
         if status.get(key):
             body += '<p><b>' + text(key) + '：</b>' + text(status[key]) + '</p>'

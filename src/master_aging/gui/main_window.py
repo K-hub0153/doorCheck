@@ -344,6 +344,7 @@ class MainWindow(QMainWindow):
         self.recovery_retry.pop(sn, None)
         requested = deepcopy(device)
         account = self.account
+        stop_requested = sn in self.pending_stops
 
         def completed(row):
             self.recovering.discard(sn)
@@ -361,17 +362,22 @@ class MainWindow(QMainWindow):
             current['run_id'] = run_id
             current['batch_id'] = row['batch_id']
             self.run_devices[run_id] = current['ip']
-            self.statuses[run_id] = json.loads(row['status'])
-            if stop:
-                self.service.stop(run_id, account=account)
+            # 工作线程可能先于查询回调返回终态，不能再用旧的“老化中”覆盖。
+            if run_id not in self.statuses or row['state'] in ('FINISHED', 'BLOCKED'):
+                self.statuses[run_id] = json.loads(row['status'])
+            ended = self.statuses[run_id]['state'] in ('FINISHED', 'BLOCKED')
+            if stop and not ended:
                 self.power_stopping.add(run_id)
+                if not stop_requested and not self.service.stop(run_id, account=account):
+                    self.pending_stops.add(sn)
+                    self.recover_device(current, force=True)
             self.device_list.upsert(current)
             self.update_device_card(run_id)
             if self.device_list.current_ip == current['ip']:
                 self.show_details(current['ip'])
-            self.log('%s：已关联云端原运行 %s，正在恢复连接和补采%s' %
-                     (sn, run_id, '，连接后停止' if stop else ''))
-            if current['ip'] != requested['ip']:
+            action = '原运行已结束' if ended else '正在停止' if stop else '正在恢复连接和补采'
+            self.log('%s：已关联云端原运行 %s，%s' % (sn, run_id, action))
+            if not ended and current['ip'] != requested['ip']:
                 self.recover_device(current, force=True)
             self.load_history()
 
@@ -397,7 +403,7 @@ class MainWindow(QMainWindow):
             self.recovery_retry[sn] = time.monotonic() + 10
             self.log('%s：查询/恢复云端运行失败，将自动重试：%s' % (sn, exc))
 
-        self.job(lambda: self.service.recover_device(requested, account=account), completed, failed)
+        self.job(lambda: self.service.recover_device(requested, account=account, stop=stop_requested), completed, failed)
 
     def selected(self):
         # 卡片增删会同步触发选择信号，只统计界面和数据中同时存在的设备。
@@ -824,16 +830,22 @@ class MainWindow(QMainWindow):
             return
         self.stop_devices(devices)
         self.refresh_power_confirmation()
-        self.log('已请求停止选中设备；离线设备会在重连后接收，设备本地保护继续生效')
+        self.log('已请求停止选中设备，无法通信时仅结束云端任务')
 
     def stop_devices(self, devices):
         for device in devices:
-            if device.get('run_id') and self.service.device_busy(device['sn']):
-                self.service.stop(device['run_id'], account=self.account)
-                self.power_stopping.add(device['run_id'])
+            run_id = device.get('run_id')
+            if self.statuses.get(run_id, {}).get('state') in ('FINISHED', 'BLOCKED'):
+                continue
+            if run_id and self.service.stop(run_id, account=self.account):
+                self.power_stopping.add(run_id)
+                self.update_device_card(run_id)
             elif device.get('identity_source') in ('hostname', 'unverified'):
                 self.log('%s：需先读取设备信息确认真实 SN，再恢复并停止原运行' % device['sn'])
             else:
+                if run_id:
+                    self.power_stopping.add(run_id)
+                    self.update_device_card(run_id)
                 self.pending_stops.add(device['sn'])
                 self.recover_device(device, force=True)
 
@@ -842,7 +854,7 @@ class MainWindow(QMainWindow):
         self.stop_devices(list(self.devices.values()))
         self.power_stopping.update(self.run_devices)
         self.refresh_power_confirmation()
-        self.log('已请求停止当前模式可操作的全部活动运行；正在恢复的设备连接后自动停止')
+        self.log('已请求停止当前模式可操作的全部活动运行，无法通信时仅结束云端任务')
 
     def waiting_power_confirmations(self):
         waiting = {}
@@ -943,6 +955,8 @@ class MainWindow(QMainWindow):
         status = self.statuses.get(run_id, {})
         if not status:
             return
+        if (run_id in self.power_stopping or status.get('stop_pending')) and status['state'] not in ('FINISHED', 'BLOCKED'):
+            status = dict(status, state='STOPPING')
         reason = status.get('storage_error') or status.get('error') or status.get('connection_error') or status.get('safety_stop') or status.get('environment_message') or ''
         latest = status.get('latest', {})
         temps = list(latest.get('temperature_c', {}).values())
@@ -1040,8 +1054,10 @@ class MainWindow(QMainWindow):
 
     def load_history(self):
         if getattr(self, 'history_loading', False):
+            self.history_reload = True
             return
         self.history_loading = True
+        self.history_reload = False
         self.history_retry = 0
         def complete(rows):
             self.history_loading = False
@@ -1049,6 +1065,17 @@ class MainWindow(QMainWindow):
             if self.restore_devices_pending:
                 self.restore_history_devices(rows)
                 self.restore_devices_pending = False
+            elif self.account == ADMIN_ACCOUNT:
+                # 管理员刷新只读取云端数据，不为查看状态创建监控线程。
+                for row in rows:
+                    run_id = row['run_id']
+                    if run_id in self.run_devices and not self.service.device_busy(row['sn']):
+                        self.statuses[run_id] = json.loads(row['status'])
+                        self.update_device_card(run_id)
+                        if self.device_list.current_ip == self.run_devices[run_id]:
+                            self.show_details(self.device_list.current_ip)
+            if self.history_reload:
+                self.load_history()
         def failed(exc):
             self.history_loading = False
             self.statistics.setText('读取历史失败：' + str(exc))
@@ -1057,14 +1084,17 @@ class MainWindow(QMainWindow):
         self.job(lambda: report_rows(self.repository), complete, failed)
 
     def restore_history_devices(self, rows):
-        """恢复云端 VSM 手动添加的活动设备；局域网设备必须由本机重新扫描发现。"""
+        """自动接回 VSM 和本机控制过的局域网运行。管理员仅展示云端卡片。"""
         known = {device['sn'] for device in self.devices.values()}
         restored = []
         for row in rows:  # Repository 按创建时间倒序；同一 SN 只检查最新记录。
             if row['sn'] in known:
                 continue
             known.add(row['sn'])
-            if not is_vsm(row) or row['state'] in ('FINISHED', 'BLOCKED'):
+            if row['state'] in ('FINISHED', 'BLOCKED'):
+                continue
+            if not is_vsm(row) and (self.account == ADMIN_ACCOUNT or row['ip'] in self.devices
+                                    or not self.service.local_logs.has_context(row['run_id'])):
                 continue
             status = json.loads(row['status'])
             status.setdefault('state', row['state'])
@@ -1072,8 +1102,13 @@ class MainWindow(QMainWindow):
             if status['state'] in ('FINISHED', 'BLOCKED'):
                 continue
             device = {'sn': row['sn'], 'ip': row['ip'], 'run_id': row['run_id'], 'batch_id': row['batch_id'],
-                      'identity_source': 'serial_id', 'discovery_note': 'VSM 手动添加的原运行'}
-            device['transport'] = 'vsm'
+                      'identity_source': 'serial_id', 'discovery_note': '正在核对原运行'}
+            if is_vsm(row):
+                device['transport'] = 'vsm'
+            else:
+                device.update(transport='ssh', port=row.get('port', 22))
+            if self.account != ADMIN_ACCOUNT and (status.get('run_id') or status.get('launch_requested')):
+                status.update(state='RECONNECTING', connection_error='正在重新获取设备状态')
             self.found(device, recover=False)
             self.run_devices[row['run_id']] = device['ip']
             self.statuses[row['run_id']] = status
@@ -1267,7 +1302,7 @@ class MainWindow(QMainWindow):
         if self.service.busy(account=self.account) and not self.closing:
             box = QMessageBox(self)
             box.setWindowTitle('设备仍在运行')
-            message = '关闭前选择如何处理当前模式可操作的设备运行。离线设备的停止命令需等待重连。'
+            message = '关闭前选择如何处理当前模式可操作的设备运行。离线时仅结束云端任务，设备端停止无法确认。'
             if self.account != ADMIN_ACCOUNT:
                 message += '其他账号的设备继续运行。'
             box.setText(message)

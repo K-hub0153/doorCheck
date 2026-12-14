@@ -11,7 +11,7 @@ from .config import database_settings
 from .accounts import run_account
 from .log_summary import cloud_record, cloud_status, compact
 from ..domain.models import utc_now
-from ..domain.interruption import finish_interrupted
+from ..domain.interruption import cloud_ended, finish_interrupted
 from ..domain.connection import connection_metadata, restore_connection, saved_connection, uses_vsm
 
 
@@ -46,6 +46,12 @@ def encode(value):
 def merge_run_status(previous, incoming):
     """多个工具可补采同一任务；较旧样本和局部断线不能覆盖设备新状态。"""
     terminal = ('FINISHED', 'BLOCKED')
+    if cloud_ended(incoming):
+        if previous.get('state') in terminal and previous.get('interruption') != incoming['interruption']:
+            return deepcopy(previous)
+        if (incoming['interruption']['kind'] == 'COMMUNICATION_LOST'
+                and (previous.get('seq') or 0) > (incoming.get('seq') or 0)):
+            return deepcopy(previous)  # 另一台控制端仍在收到更新的采样。
     if incoming.get('interruption') and incoming['state'] == 'FINISHED':
         if previous.get('state') in terminal and not previous.get('interruption'):
             return deepcopy(previous)  # 已落盘的正常终态优先于其他工具的事后中断推断。
@@ -60,9 +66,7 @@ def merge_run_status(previous, incoming):
             return merged
     older = (incoming.get('seq') or 0) < (previous.get('seq') or 0)
     regresses_final = previous.get('state') in terminal and incoming['state'] not in terminal
-    local_disconnect = (bool(previous.get('run_id')) and incoming['state'] == 'RECONNECTING'
-                        and previous.get('state') != 'RECONNECTING')
-    merged = deepcopy(previous if older or regresses_final or local_disconnect else incoming)
+    merged = deepcopy(previous if older or regresses_final else incoming)
     if merged.get('state') not in terminal and (previous.get('stop_pending') or incoming.get('stop_pending')):
         merged['stop_pending'] = True
     return merged
@@ -144,11 +148,18 @@ class Repository:
     def save_status(self, run_id, status, log_transition=True):
         status = cloud_status(status)
         with self.connection() as db:
-            db.execute('SELECT run_status FROM master_aging_run WHERE run_id=%s FOR UPDATE', (run_id,))
+            db.execute('SELECT run_status,record_offset FROM master_aging_run WHERE run_id=%s FOR UPDATE', (run_id,))
             saved = db.fetchone()
             if not saved:
                 raise ValueError('运行不存在')
-            status = merge_run_status(json.loads(saved['run_status']), status)
+            previous = json.loads(saved['run_status'])
+            evidence = status.get('interruption') or {}
+            # 状态按 5 分钟节流，日志游标逐条更新。其他电脑仍在补采时不自动结束。
+            if (evidence.get('kind') == 'COMMUNICATION_LOST' and evidence.get('record_offset') is not None
+                    and saved['record_offset'] > evidence['record_offset']
+                    and previous['state'] not in ('FINISHED', 'BLOCKED')):
+                return previous
+            status = merge_run_status(previous, status)
             db.execute('UPDATE master_aging_run SET state=%s,result=%s,run_status=%s WHERE run_id=%s',
                        (status['state'], status.get('result'), encode(status), run_id))
             for key, item in status.get('items', {}).items():

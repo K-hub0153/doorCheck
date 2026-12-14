@@ -61,6 +61,9 @@ class LocalLogs:
             directory.mkdir(parents=True, exist_ok=True)
         return directory
 
+    def has_context(self, run_id):
+        return (self.directory(run_id, create=False) / 'context.json').is_file()
+
     def cursor(self, run_id):
         with self._lock:
             if run_id not in self._cursors:
