@@ -7,7 +7,11 @@ def main():
     from .gui.main_window import MainWindow
     app = QApplication.instance() or QApplication(sys.argv)
     try:
-        window = MainWindow()
+        from .gui.login_dialog import choose_storage
+        storage = choose_storage()
+        if storage is None:
+            return 0
+        window = MainWindow(storage)
     except Exception as exc:
         from .infrastructure.local_logs import application_logger
         try:

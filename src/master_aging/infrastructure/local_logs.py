@@ -18,11 +18,12 @@ def log_root():
     return app_dir() / 'logs' / 'master_aging'
 
 
-def application_logger():
-    logger = logging.getLogger('master_aging')
+def application_logger(root=None):
+    logger = logging.getLogger('master_aging' if root is None else 'master_aging.' + str(root))
+    root = root or log_root()
     if not logger.handlers:
-        log_root().mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(str(log_root() / 'application.log'),
+        root.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(str(root / 'application.log'),
                                       maxBytes=10 * 2**20, backupCount=5, encoding='utf-8')
         handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
         logger.addHandler(handler)

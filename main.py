@@ -75,7 +75,11 @@ def main():
             from src.master_aging.gui.main_window import MainWindow as MasterAgingWindow
 
             logger.info("启动主控设备老化工具")
-            window = MasterAgingWindow()
+            from src.master_aging.gui.login_dialog import choose_storage
+            storage = choose_storage()
+            if storage is None:
+                return
+            window = MasterAgingWindow(storage)
         elif mode == 'speaker_indoor':
             logger.info("启动智能室内音箱产测工具")
             window = SpeakerTestWindow(speaker_type='indoor')

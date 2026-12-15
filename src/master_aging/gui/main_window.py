@@ -22,12 +22,14 @@ from ..infrastructure.config import load_config
 from ..infrastructure.repository import Repository
 from ..infrastructure.accounts import ADMIN_ACCOUNT, AccountRepository, DeviceOccupied, run_account
 from .login_dialog import LoginDialog
+from .packages_panel import PackagesPanel
+from ..infrastructure.local_repository import LocalRepository
 from ..infrastructure.report_server import ReportServer
 from ..infrastructure.report_view import report_rows
 from .plan_dialog import PlanDialog
 from .power_confirmation_dialog import PowerConfirmationDialog
 from .execution_log_dialog import ExecutionLogDialog
-from ..infrastructure.local_logs import application_logger, log_root
+from ..infrastructure.local_logs import application_logger
 from .metrics_panel import MetricsPanel
 from .device_list_panel import DeviceListPanel, action_icon
 from .discovery_dialogs import DeviceSelectionDialog, InterfaceDialog
@@ -38,21 +40,20 @@ from ..domain.progress import storage_wait_text
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, storage=None):
         super().__init__()
         self.setWindowTitle('主控设备老化工具')
         self.resize(1380, 900)
         self.setMinimumSize(1080, 720)
         self.setStyleSheet(STYLE)
-        self.logger = application_logger()
-        self.account = None
         self.session_version = 0
-        self.global_repository = Repository()
-        self.repository = AccountRepository(self.global_repository)
+        self.global_repository = storage or Repository()
+        self.account = self.global_repository.local_account
+        self.repository = AccountRepository(self.global_repository, self.account)
         self.service = RunService(self.global_repository)
         self.report_server = ReportServer(self.repository)
-        self.plan = load_config()
-        self.quality_mode = False
+        self.plan = self.read_plan()
+        self.quality_mode = self.account is not None
         self.plan_valid = False
         plan_error = None
         try:
@@ -83,9 +84,8 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(400)
+        self.update_storage_ui()
         self.load_history()
-        self.log('数据存储：MySQL ' + self.repository.description)
-        self.log('详细日志目录：' + str(log_root()))
         if plan_error:
             self.log('已读取的计划需要重新配置：' + plan_error)
 
@@ -245,8 +245,11 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.detail, '运行详情')
         self.messages = LogView()
         self.tabs.addTab(self.messages, '操作日志')
+        if self.repository.local:
+            self.packages = PackagesPanel(self)
+            self.tabs.addTab(self.packages, '归档与上传')
         footer = QHBoxLayout()
-        hint = QLabel('历史、日志与附件统一保存至 MySQL · 报告按需查看')
+        hint = self.storage_hint = QLabel()
         hint.setObjectName('muted')
         footer.addWidget(hint, 1)
         content_layout.addLayout(footer)
@@ -353,7 +356,7 @@ class MainWindow(QMainWindow):
             self.pending_stops.discard(sn)
             if not row or current is None:
                 if stop:
-                    self.log('%s：没有需要停止的云端运行' % sn)
+                    self.log('%s：没有需要停止的运行' % sn)
                 return
             if is_vsm(row) and not is_vsm(current):
                 self.found(dict(current, ip=row['ip'], transport='vsm'), recover=False)
@@ -376,7 +379,7 @@ class MainWindow(QMainWindow):
             if self.device_list.current_ip == current['ip']:
                 self.show_details(current['ip'])
             action = '原运行已结束' if ended else '正在停止' if stop else '正在恢复连接和补采'
-            self.log('%s：已关联云端原运行 %s，%s' % (sn, run_id, action))
+            self.log('%s：已关联原运行 %s，%s' % (sn, run_id, action))
             if not ended and current['ip'] != requested['ip']:
                 self.recover_device(current, force=True)
             self.load_history()
@@ -401,7 +404,7 @@ class MainWindow(QMainWindow):
                 self.log('%s：%s' % (sn, exc))
                 return
             self.recovery_retry[sn] = time.monotonic() + 10
-            self.log('%s：查询/恢复云端运行失败，将自动重试：%s' % (sn, exc))
+            self.log('%s：查询/恢复运行失败，将自动重试：%s' % (sn, exc))
 
         self.job(lambda: self.service.recover_device(requested, account=account, stop=stop_requested), completed, failed)
 
@@ -461,6 +464,8 @@ class MainWindow(QMainWindow):
         self.update_selection_count()
 
     def manual_add(self):
+        if self.repository.local:
+            return
         try:
             check_platform()
         except Exception as exc:
@@ -567,7 +572,7 @@ class MainWindow(QMainWindow):
                 self.scan_label.setText('扫描完成 · 发现 %s 台设备' % len(devices))
                 self.log('子网扫描完成，发现 %s 台设备' % len(devices))
                 if not devices:
-                    QMessageBox.information(self, '扫描结果', '未发现任何设备，请检查设备与电脑是否在同一局域网。')
+                    QMessageBox.information(self, '扫描结果', '未发现匹配的主控。无需外网，请检查所选网卡、局域网地址、SSH 服务和设备身份。')
                     return
                 dialog = DeviceSelectionDialog(devices, self)
                 if dialog.exec_() == QDialog.Accepted:
@@ -652,7 +657,7 @@ class MainWindow(QMainWindow):
         if not devices and self.device_list.current_ip in self.devices:
             devices = [self.devices[self.device_list.current_ip]]
         if not devices:
-            QMessageBox.information(self, '读取设备信息', '请先扫描或手动添加设备，再点击设备卡片或勾选需要读取的设备。')
+            QMessageBox.information(self, '读取设备信息', '请先添加设备，再点击设备卡片或勾选需要读取的设备。')
             return
         for device in devices:
             self.probe(device)
@@ -667,7 +672,72 @@ class MainWindow(QMainWindow):
             for col, button in enumerate(visible):
                 self.actions_layout.addWidget(button, row, col * span, 1, span)
 
+    @property
+    def cloud_admin(self):
+        return not self.repository.local and self.account == ADMIN_ACCOUNT
+
+    @property
+    def plan_path(self):
+        if self.repository.local:
+            return self.global_repository.root / 'plan.yaml'
+        return None
+
+    def read_plan(self):
+        path = self.plan_path
+        return load_config(path if path and path.exists() else None)
+
+    def update_storage_ui(self):
+        local = self.repository.local
+        self.logger = application_logger(self.global_repository.root if local else None)
+        self.manual_button.setVisible(not local)
+        self.device_list.set_local_mode(local)
+        self.mode_button.setVisible(not local)
+        self.scan_label.setText('仅支持子网扫描 · 无需外网' if local else '自动识别本机局域网')
+        if local:
+            self.mode_label.setText('本地老化 · ' + self.account)
+            self.storage_hint.setText('仅本机当前账号可见 · 批次结束自动打包 · 前往「归档与上传」手动同步')
+            self.packages.bind(self.global_repository)
+        else:
+            self.storage_hint.setText('云端老化 · 历史和采样摘要保存至 MySQL · 详细日志保存在本机')
+        self.log('数据存储：' + self.repository.description)
+        self.log('详细日志目录：' + str(self.service.local_logs.root))
+
+    def can_switch_local_account(self):
+        if not self.repository.local:
+            return False
+        if not self.service.busy() and not self.jobs:
+            self.packages.check(force=True)
+        if self.service.busy() or self.jobs or self.packages.busy or self.closing:
+            self.show_toast('请等待当前任务、数据读写和设备操作结束后再切换账号')
+            return False
+        return True
+
+    def switch_local_account(self):
+        if not self.can_switch_local_account():
+            return
+        dialog = LoginDialog(self)
+        dialog.setWindowTitle('本地老化 · 切换账号')
+        dialog.username.setText(self.account)
+        dialog.username.selectAll()
+        if dialog.exec_() != QDialog.Accepted or dialog.account == self.account:
+            return
+        if not self.can_switch_local_account():
+            return
+        previous = self.global_repository
+        try:
+            storage = LocalRepository(dialog.account)
+            service = RunService(storage)
+        except Exception as exc:
+            self.error(exc)
+            return
+        self.global_repository = storage
+        self.service = service
+        self.set_account(dialog.account)
+        previous.close()
+
     def switch_mode(self):
+        if self.repository.local:
+            return
         if self.account is None:
             self.switch_account()
         else:
@@ -676,6 +746,9 @@ class MainWindow(QMainWindow):
             self.set_account(None)
 
     def switch_account(self):
+        if self.repository.local:
+            self.switch_local_account()
+            return
         if not self.confirm_account_switch():
             return
         dialog = LoginDialog(self)
@@ -686,10 +759,11 @@ class MainWindow(QMainWindow):
             self.set_account(dialog.account)
 
     def set_account(self, account):
+        view = AccountRepository(self.global_repository, account)
         self.session_version += 1
         self.account = account
         self.quality_mode = account is not None
-        self.repository = AccountRepository(self.global_repository, account)
+        self.repository = view
         self.report_server.set_session(self.repository)
         for dialog in list(self.log_dialogs.values()):
             dialog.close()
@@ -717,6 +791,8 @@ class MainWindow(QMainWindow):
         self.device_list.clear()
         self.metrics.clear()
         self.metric_queries.clear()
+        self.statistics.clear()
+        self.toast_label.hide()
         self.history.setRowCount(0)
         self.history_loading = False
         self.restore_devices_pending = True
@@ -740,12 +816,13 @@ class MainWindow(QMainWindow):
                 '质检模式 · ' + account if account else '生产模式')
         self.mode_label.setText('当前模式：' + mode)
         self.mode_button.setText('切换生产模式' if self.quality_mode else '切换质检模式')
-        if not self.quality_mode:
+        self.update_storage_ui()
+        if not self.quality_mode or self.repository.local:
             try:
                 self.reload_plan()
             except Exception as exc:
                 self.error(exc)
-        self.log('已切换为' + mode)
+        self.log('已切换为' + self.mode_label.text())
         self.load_history()
 
     def confirm_account_switch(self):
@@ -768,14 +845,15 @@ class MainWindow(QMainWindow):
     def reload_plan(self):
         self.plan_valid = False
         self.plan_label.setText('配置文件无效，请由质检人员检查计划')
-        self.plan = validate_plan(load_config())
+        self.plan = self.read_plan()
+        validate_plan(self.plan)
         self.plan_valid = True
         self.update_plan_summary()
 
     def configure(self):
         if not self.quality_mode:
             return
-        dialog = PlanDialog(self.plan, self)
+        dialog = PlanDialog(self.plan, self, self.plan_path)
         if dialog.exec_():
             self.plan = dialog.plan
             self.plan_valid = True
@@ -797,7 +875,7 @@ class MainWindow(QMainWindow):
             if any(device['ip'] in self.probing for device in devices):
                 raise ValueError('所选设备正在读取信息，请等待完成后开始老化')
             if any(device['sn'] in self.recovering or device['sn'] in self.recovery_retry for device in devices):
-                raise ValueError('正在核对所选设备的云端原运行，请等待恢复完成后操作')
+                raise ValueError('正在核对所选设备的原运行，请等待恢复完成后操作')
             if not self.quality_mode:
                 self.reload_plan()
             if not self.plan_valid:
@@ -830,7 +908,7 @@ class MainWindow(QMainWindow):
             return
         self.stop_devices(devices)
         self.refresh_power_confirmation()
-        self.log('已请求停止选中设备，无法通信时仅结束云端任务')
+        self.log('已请求停止选中设备，无法通信时仅在工具中结束任务')
 
     def stop_devices(self, devices):
         for device in devices:
@@ -854,7 +932,7 @@ class MainWindow(QMainWindow):
         self.stop_devices(list(self.devices.values()))
         self.power_stopping.update(self.run_devices)
         self.refresh_power_confirmation()
-        self.log('已请求停止当前模式可操作的全部活动运行，无法通信时仅结束云端任务')
+        self.log('已请求停止当前模式可操作的全部活动运行，无法通信时仅在工具中结束任务')
 
     def waiting_power_confirmations(self):
         waiting = {}
@@ -1015,14 +1093,14 @@ class MainWindow(QMainWindow):
             self.detail.setPlainText(json.dumps(status, ensure_ascii=False, indent=2))
 
     def load_metrics(self, run_id):
-        """按需从当前账号的云端视图补齐曲线；不依赖执行电脑上的本地日志。"""
+        """按需从当前账号的仓储补齐曲线。"""
         if not run_id or self.closing:
             return
         query = self.metric_queries.setdefault(run_id, {'after_seq': 0, 'next_at': 0})
         if query.get('loading') or query.get('complete') or time.monotonic() < query['next_at']:
             return
         query['loading'] = True
-        self.metrics.set_message(run_id, '读取云端采样…')
+        self.metrics.set_message(run_id, '读取采样…')
         # 固定仓储视图，避免工作线程执行期间切换账号后读到新会话的数据。
         repository, after_seq = self.repository, query['after_seq']
         def fetch():
@@ -1047,9 +1125,9 @@ class MainWindow(QMainWindow):
         def failed(exc):
             query.update(loading=False, next_at=time.monotonic() + 10)
             if query.get('error') != str(exc):
-                self.log('云端曲线读取失败：' + str(exc))
+                self.log('曲线读取失败：' + str(exc))
             query['error'] = str(exc)
-            self.metrics.set_message(run_id, '云端采样读取失败，重试中')
+            self.metrics.set_message(run_id, '采样读取失败，重试中')
         self.job(fetch, complete, failed)
 
     def load_history(self):
@@ -1065,7 +1143,7 @@ class MainWindow(QMainWindow):
             if self.restore_devices_pending:
                 self.restore_history_devices(rows)
                 self.restore_devices_pending = False
-            elif self.account == ADMIN_ACCOUNT:
+            elif self.cloud_admin:
                 # 管理员刷新只读取云端数据，不为查看状态创建监控线程。
                 for row in rows:
                     run_id = row['run_id']
@@ -1093,7 +1171,7 @@ class MainWindow(QMainWindow):
             known.add(row['sn'])
             if row['state'] in ('FINISHED', 'BLOCKED'):
                 continue
-            if not is_vsm(row) and (self.account == ADMIN_ACCOUNT or row['ip'] in self.devices
+            if not is_vsm(row) and (self.cloud_admin or row['ip'] in self.devices
                                     or not self.service.local_logs.has_context(row['run_id'])):
                 continue
             status = json.loads(row['status'])
@@ -1107,7 +1185,7 @@ class MainWindow(QMainWindow):
                 device['transport'] = 'vsm'
             else:
                 device.update(transport='ssh', port=row.get('port', 22))
-            if self.account != ADMIN_ACCOUNT and (status.get('run_id') or status.get('launch_requested')):
+            if not self.cloud_admin and (status.get('run_id') or status.get('launch_requested')):
                 status.update(state='RECONNECTING', connection_error='正在重新获取设备状态')
             self.found(device, recover=False)
             self.run_devices[row['run_id']] = device['ip']
@@ -1115,7 +1193,7 @@ class MainWindow(QMainWindow):
             self.metrics.update_status(row['run_id'], status)
             self.update_device_card(row['run_id'])
             # 管理员可以查看活动卡片，但仍需在历史记录中手动接回连接。
-            if self.account != ADMIN_ACCOUNT:
+            if not self.cloud_admin:
                 restored.append(device)
         if self.device_list.current_ip is not None:
             self.show_details(self.device_list.current_ip)
@@ -1172,7 +1250,7 @@ class MainWindow(QMainWindow):
     def open_log(self, run_id):
         self.repository.get(run_id)
         if run_id not in self.log_dialogs:
-            dialog = ExecutionLogDialog(self.repository, run_id, self.report_server, self)
+            dialog = ExecutionLogDialog(self.repository, run_id, self.report_server, self, self.service.local_logs)
             self.log_dialogs[run_id] = dialog
             dialog.finished.connect(lambda: self.log_dialogs.pop(run_id, None))
         dialog = self.log_dialogs[run_id]
@@ -1197,7 +1275,13 @@ class MainWindow(QMainWindow):
             row = self.repository.get(run_id)
             if row['sync_complete']:
                 raise ValueError('这条运行已结束且数据已同步，无需恢复补采')
-            if is_vsm(row):
+            if self.repository.local:
+                device = next((d for d in self.devices.values() if d['sn'] == row['sn']
+                               and d.get('identity_source') == 'serial_id'), None)
+                if not device:
+                    raise ValueError('请先子网扫描并确认该设备的 SN，再恢复补采')
+                address = device['ip']
+            elif is_vsm(row):
                 check_platform()
                 device = manual_device(row['sn'])
                 address = device['ip']
@@ -1222,6 +1306,8 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, '操作未完成', str(error))
 
     def tick(self):
+        if self.repository.local:
+            self.packages.check(force=self.closing and not self.service.busy() and not self.jobs)
         if (not self.closing and self.restore_devices_pending and self.history_retry
                 and time.monotonic() >= self.history_retry):
             self.load_history()
@@ -1302,8 +1388,8 @@ class MainWindow(QMainWindow):
         if self.service.busy(account=self.account) and not self.closing:
             box = QMessageBox(self)
             box.setWindowTitle('设备仍在运行')
-            message = '关闭前选择如何处理当前模式可操作的设备运行。离线时仅结束云端任务，设备端停止无法确认。'
-            if self.account != ADMIN_ACCOUNT:
+            message = '关闭前选择如何处理当前模式可操作的设备运行。离线时仅在工具中结束任务，设备端停止无法确认。'
+            if not self.cloud_admin and not self.repository.local:
                 message += '其他账号的设备继续运行。'
             box.setText(message)
             stop = box.addButton('停止并等待', QMessageBox.AcceptRole)
@@ -1320,6 +1406,8 @@ class MainWindow(QMainWindow):
         if not self.service.busy(account=self.account):
             self.detached = True
             self.service.shutdown(detach=True)
+        if self.repository.local and not self.service.busy() and not self.jobs:
+            self.packages.check(force=True)
         if self.service.busy() or self.jobs:
             self.closing = True
             self.log('正在结束控制线程，请稍候。')
@@ -1329,6 +1417,8 @@ class MainWindow(QMainWindow):
         for dialog in list(self.log_dialogs.values()):
             dialog.close()
         self.report_server.close()
+        if self.repository.local:
+            self.global_repository.close()
         self.service.shutdown(detach=True)
         self.work_pool.shutdown(wait=False)
         event.accept()

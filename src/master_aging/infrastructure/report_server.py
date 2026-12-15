@@ -51,7 +51,7 @@ class ReportServer:
                 except ValueError:
                     self.send_error(404, 'Report or attachment not found')
                 except StorageUnavailable:
-                    self.send_error(503, 'MySQL unavailable; retry after reconnection')
+                    self.send_error(503, 'Storage unavailable')
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 except Exception:

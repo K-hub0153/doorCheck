@@ -200,7 +200,8 @@ class DeviceListPanel(QScrollArea):
         self.cards_layout = QVBoxLayout(content)
         self.cards_layout.setContentsMargins(8, 8, 8, 8)
         self.cards_layout.setSpacing(10)
-        self.empty = QLabel('暂无设备\n\n点击「子网扫描」发现局域网设备\n或在 macOS 点击「手动添加」通过 VSM 接入')
+        self.empty = QLabel()
+        self.set_local_mode(False)
         self.empty.setObjectName('muted')
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setWordWrap(True)
@@ -210,6 +211,12 @@ class DeviceListPanel(QScrollArea):
         self.freshness_timer = QTimer(self)
         self.freshness_timer.timeout.connect(self.update_freshness)
         self.freshness_timer.start(10000)
+
+    def set_local_mode(self, local):
+        message = '暂无设备\n\n点击「子网扫描」发现局域网设备'
+        if not local:
+            message += '\n或在 macOS 点击「手动添加」通过 VSM 接入'
+        self.empty.setText(message)
 
     def update_freshness(self):
         for card in self.cards.values():

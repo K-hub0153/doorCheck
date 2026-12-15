@@ -39,9 +39,10 @@ class SettingsForm(QFormLayout):
 
 
 class PlanDialog(QDialog):
-    def __init__(self, plan, parent=None):
+    def __init__(self, plan, parent=None, config_file=None):
         super().__init__(parent)
         self.setStyleSheet(STYLE)
+        self.config_file = config_file
         self.plan = deepcopy(plan)
         self.plan.pop('operator', None)
         self.plan.pop('station', None)
@@ -299,7 +300,7 @@ class PlanDialog(QDialog):
             plan.pop('station_isolation_confirmed', None)
             plan['environment'] = {'cabinet_id': self.cabinet.text().strip() or None}
             validate_plan(plan)
-            save_config(plan)
+            save_config(plan, self.config_file)
             self.plan = plan
             self.accept()
         except OSError as exc:

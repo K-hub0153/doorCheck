@@ -14,10 +14,10 @@ from .log_view import LogView
 
 
 class ExecutionLogDialog(QDialog):
-    def __init__(self, repository, run_id, report_server, parent=None):
+    def __init__(self, repository, run_id, report_server, parent=None, local_logs=None):
         super().__init__(parent)
         self.repository, self.run_id = repository, run_id
-        self.local_logs = LocalLogs()
+        self.local_logs = local_logs or LocalLogs()
         self.report_server = report_server
         self.controller_id = 0
         self.last_seq = None
@@ -32,18 +32,18 @@ class ExecutionLogDialog(QDialog):
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
-        self.status.setText('正在从 MySQL 读取日志…')
+        self.status.setText('正在读取日志…')
         layout.addWidget(self.status)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
         self.execution = self.viewer()
-        self.execution.setPlainText('运行：%s\n时间为 UTC；每两秒刷新。优先显示本机详细日志；其他电脑运行显示云端摘要。窗口读取日志末尾 1 MiB，保留最近 5000 行；完整记录请打开本地详细日志目录。' % run_id)
+        self.execution.setPlainText('运行：%s\n时间为 UTC；每两秒刷新。优先显示本机详细日志。窗口读取日志末尾 1 MiB，保留最近 5000 行；完整记录请打开本地详细日志目录。' % run_id)
         self.tabs.addTab(self.execution, '执行日志')
         self.controller = self.viewer()
         self.tabs.addTab(self.controller, '连接与部署')
         actions = QHBoxLayout()
         for title, callback in (('刷新', self.refresh_now), ('本地详细日志目录', self.open_local_directory),
-                                ('查看云端日志摘要', self.open_full_log),
+                                ('查看日志摘要', self.open_full_log),
                                 ('查看本次报告', self.open_report), ('关闭', self.close)):
             button = QPushButton(title)
             button.clicked.connect(callback)
@@ -129,7 +129,7 @@ class ExecutionLogDialog(QDialog):
             row, start_seq, records, logs, artifacts, local_controller = future.result()
             self.setWindowTitle('执行日志 · %s · %s' % (row['sn'], run_account(row) or 'None'))
             if self.last_seq is None and start_seq:
-                self.execution.appendPlainText('较早的记录已省略，可通过“查看云端日志摘要”查看。')
+                self.execution.appendPlainText('较早的记录已省略，可通过“查看日志摘要”查看。')
             self.last_seq = start_seq
             status = json.loads(row['status'])
             self.status.setText('%s (%s) · %s · %s\n%s' % (

@@ -86,6 +86,13 @@ class AccountRepository:
     def __init__(self, repository, account=None):
         self._repository = repository
         self.account = validate_account(account)
+        self.local = getattr(repository, 'local_account', None) is not None
+        if self.local and self.account != repository.local_account:
+            raise ValueError('本地仓储与登录账号不匹配')
+
+    def _visible(self, row):
+        owner = run_account(row)
+        return owner == self.account if self.local else can_access_owner(owner, self.account)
 
     @property
     def production_only(self):
@@ -96,11 +103,14 @@ class AccountRepository:
         return self._repository.description
 
     def get(self, run_id):
-        return require_access(self._repository.get(run_id), self.account)
+        row = self._repository.get(run_id)
+        if not row or not self._visible(row):
+            raise ValueError('运行不存在或不属于当前账号')
+        return row
 
     def runs(self, unfinished=False, batch_id=None):
         return [row for row in self._repository.runs(unfinished=unfinished, batch_id=batch_id)
-                if can_access_owner(run_account(row), self.account)]
+                if self._visible(row)]
 
     def records(self, run_id, *args, **kwargs):
         self.get(run_id)

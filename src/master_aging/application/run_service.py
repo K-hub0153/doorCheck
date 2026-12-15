@@ -17,7 +17,7 @@ from ..domain.policies import validate_plan
 from ..infrastructure.repository import StorageUnavailable, RunOwned
 from ..infrastructure.local_logs import LocalLogs
 from ..infrastructure.log_summary import CLOUD_INTERVAL_S, cloud_status, state_signature
-from ..infrastructure.accounts import (ADMIN_ACCOUNT, DeviceOccupied, can_access_owner,
+from ..infrastructure.accounts import (DeviceOccupied, can_access_owner,
                                        require_access, run_account, validate_account)
 
 
@@ -30,7 +30,8 @@ class RunService:
     """每个设备一条串行控制通道；跨设备并行，事件通过线程安全队列交给 GUI。"""
     def __init__(self, repository, transport_factory=create_transport, local_logs=None):
         self.repository = repository
-        self.local_logs = local_logs if local_logs is not None else LocalLogs()
+        self.local_account = getattr(repository, 'local_account', None)
+        self.local_logs = local_logs or (repository.local_logs if self.local_account else LocalLogs())
         self._cloud_status = {}
         self.controller_id = new_id()
         self.transport_factory = transport_factory
@@ -49,7 +50,22 @@ class RunService:
             # UI 可以从 DB 重读，持久化绝不依赖界面消费速度。
             pass
 
+    def _check_session(self, account, devices=()):
+        if self.local_account:
+            if account != self.local_account:
+                raise ValueError('本地运行仅限当前登录账号')
+            if any(is_vsm(device) for device in devices):
+                raise ValueError('本地老化仅支持子网扫描的设备')
+
+    def _can_access(self, owner, account):
+        if self.local_account:
+            return owner == account == self.local_account
+        return can_access_owner(owner, account)
+
     def start(self, devices, plan, account=None):
+        self._check_session(account, devices)
+        if self.local_account and any(d.get('identity_source') != 'serial_id' for d in devices):
+            raise ValueError('请先子网扫描并读取设备信息确认 SN')
         with self._recovery_lock:
             return self._start(devices, plan, validate_account(account))
 
@@ -121,7 +137,7 @@ class RunService:
 
     def visible(self, run_id, account=None):
         with self._lock:
-            return run_id in self.run_accounts and can_access_owner(self.run_accounts[run_id], account)
+            return run_id in self.run_accounts and self._can_access(self.run_accounts[run_id], account)
 
     def batch_for_run(self, run_id):
         with self._lock:
@@ -131,7 +147,7 @@ class RunService:
         with self._lock:
             return [(run_id, deepcopy(value['device']), deepcopy(value['status']))
                     for run_id, value in self.active.items()
-                    if can_access_owner(self.run_accounts.get(run_id), account)]
+                    if self._can_access(self.run_accounts.get(run_id), account)]
 
     def account_switch_blockers(self):
         """检查本机所有后台任务，包含其他账号仍在执行的任务。"""
@@ -146,6 +162,7 @@ class RunService:
 
     def recover_device(self, device, account=None, stop=False):
         """扫描或手动添加后，仅接回该 SN 的原任务，不创建新批次。"""
+        self._check_session(account, [device])
         if device.get('identity_source') in ('hostname', 'unverified'):
             return None
         # 用户点击的是卡片上的那次运行，不能误停同一 SN 随后启动的新任务。
@@ -156,7 +173,7 @@ class RunService:
         else:
             row = self.repository.unfinished_for_sn(device['sn'])
         if row:
-            if not can_access_owner(run_account(row), account):
+            if not self._can_access(run_account(row), account):
                 if row['state'] in ('FINISHED', 'BLOCKED'):
                     return None
                 raise DeviceOccupied('设备已被其他账号的任务占用，不能恢复或停止；请待原任务结束')
@@ -173,6 +190,7 @@ class RunService:
             return self._resume(run_id, ip, device, stop, account)
 
     def _resume(self, run_id, ip, device, stop, account):
+        self._check_session(account, [device or {'ip': ip or ''}])
         if self.detaching.is_set():
             raise ValueError('工具正在退出，不能恢复运行')
         row = self.repository.get(run_id)
@@ -219,7 +237,7 @@ class RunService:
 
     def stop(self, run_id, account=None):
         with self._lock:
-            if run_id in self.active and not can_access_owner(self.run_accounts.get(run_id), account):
+            if run_id in self.active and not self._can_access(self.run_accounts.get(run_id), account):
                 raise ValueError('不能操作其他账号的运行')
             control = self.active.get(run_id)
             if not control:
@@ -252,12 +270,14 @@ class RunService:
                 return
             self._finish_offline(run_id, control, status, json.loads(row['snapshot']), '等待设备响应超时')
         except Exception as exc:
-            self.notify(run_id, dict(status, storage_error='云端停止未完成：' + str(exc)))
+            self.notify(run_id, dict(status, storage_error='停止未完成：' + str(exc)))
 
     def _finish_offline(self, run_id, control, status, plan, error):
         manual = control['stop'].is_set()
         reason = ('已按操作员要求结束云端任务' if manual else
                   '连续 %s 次未能获取设备状态，已结束云端任务' % MAX_STATUS_FAILURES)
+        if self.local_account:
+            reason = reason.replace('云端任务', '本地任务')
         evidence = {'kind': 'OFFLINE_STOP' if manual else 'COMMUNICATION_LOST',
                     'reason': reason + '，设备端停止未确认', 'detected_at': utc_now(),
                     'last_observed_at': (status.get('latest') or {}).get('sample_utc') or status.get('updated_at'),
@@ -287,6 +307,7 @@ class RunService:
         涉及云端读取和恢复，调用方必须在后台执行。返回排队的运行及逐台恢复失败原因，
         排队成功不代表设备已收到确认，最终以设备状态为准。
         """
+        self._check_session(account)
         account = validate_account(account)
         with self._recovery_lock:
             row = require_access(self.repository.get(run_id), account)
@@ -300,7 +321,7 @@ class RunService:
             for member in rows:
                 require_access(member, account)
                 if member['batch_id'] != batch_id:
-                    raise ValueError('云端批次数据不一致，请刷新后重新确认')
+                    raise ValueError('批次数据不一致，请刷新后重新确认')
             errors = {}
             eligible = {member['run_id'] for member in rows if member['state'] not in ('FINISHED', 'BLOCKED')}
             for member in rows:
@@ -318,7 +339,7 @@ class RunService:
             with self._lock:
                 ids = [member_id for member_id, control in self.active.items()
                        if member_id in eligible and control['batch_id'] == batch_id
-                       and can_access_owner(self.run_accounts.get(member_id), account)
+                       and self._can_access(self.run_accounts.get(member_id), account)
                        and not control['stop'].is_set()
                        and control['status'].get('state') not in ('FINISHED', 'BLOCKED')]
                 if not ids:
@@ -803,15 +824,21 @@ class RunService:
             self.detaching.set()
         with self._lock:
             for run_id, control in self.active.items():
-                if not detach and not can_access_owner(self.run_accounts.get(run_id), account):
+                if not detach and not self._can_access(self.run_accounts.get(run_id), account):
                     continue
                 if not detach:
                     self._request_stop(run_id, control)
                 control['wake'].set()
 
-    def busy(self, account=ADMIN_ACCOUNT):
+    def busy(self, account=...):
         with self._lock:
-            return any(can_access_owner(self.run_accounts.get(run_id), account) for run_id in self.active)
+            if account is ...:
+                return bool(self.active)
+            return any(self._can_access(self.run_accounts.get(run_id), account) for run_id in self.active)
+
+    def active_batches(self):
+        with self._lock:
+            return {control['batch_id'] for control in self.active.values()}
 
     def device_busy(self, sn):
         with self._lock:

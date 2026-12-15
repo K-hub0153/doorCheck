@@ -1,5 +1,5 @@
 """MySQL 保存老化结论、关键事件与精简指标；详细日志由 PC 单独落盘。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import base64
 import json
@@ -17,6 +17,10 @@ from ..domain.connection import connection_metadata, restore_connection, saved_c
 
 class StorageUnavailable(RuntimeError):
     """数据库事务未完成，设备日志和采集游标必须保持可重试。"""
+
+    def __init__(self, message, *, mysql_code=None):
+        super().__init__(message)
+        self.mysql_code = mysql_code
 
 
 class RunOwned(RuntimeError):
@@ -73,6 +77,15 @@ def merge_run_status(previous, incoming):
 
 
 class Repository:
+    local_account = None
+    insert_batch = 'INSERT IGNORE INTO master_aging_batch (batch_id,created_at) VALUES (%s,%s)'
+    insert_device = 'INSERT IGNORE INTO master_aging_device (sn) VALUES (%s)'
+    upsert_item = """INSERT INTO master_aging_item_run (run_id,item,result,payload) VALUES (%s,%s,%s,%s)
+                     ON DUPLICATE KEY UPDATE result=VALUES(result),payload=VALUES(payload)"""
+    upsert_ledger = """INSERT INTO master_aging_ledger (run_id,target,payload) VALUES (%s,%s,%s)
+                       ON DUPLICATE KEY UPDATE payload=VALUES(payload)"""
+    lease = 'DATE_ADD(UTC_TIMESTAMP(),INTERVAL 5 MINUTE)'
+
     def __init__(self, settings=None):
         self.settings = dict(settings if settings is not None else database_settings())
         if not self.settings.get('database'):
@@ -99,19 +112,28 @@ class Repository:
             with db.cursor() as cursor:
                 yield cursor
             db.commit()
-        except pymysql.MySQLError as exc:
-            if db is not None:
-                db.rollback()
-            # 不包含 DSN、密码或 SQL 参数。
-            raise StorageUnavailable('MySQL 数据读写失败（错误码 %s），请检查数据库连接或权限' %
-                                     (exc.args[0] if exc.args else '未知')) from exc
-        except Exception:
-            if db is not None:
-                db.rollback()
-            raise
+        except Exception as exc:
+            # 断线后 PyMySQL 会关闭套接字，回滚报错不能覆盖原始异常。
+            if db is not None and db.open:
+                with suppress(pymysql.MySQLError, OSError):
+                    db.rollback()
+            if not isinstance(exc, pymysql.MySQLError):
+                raise
+            code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+            if code in (2002, 2003, 2005):
+                reason = '无法连接云端 MySQL，请检查网络和数据库地址'
+            elif code in (0, 2006, 2013, 2055):
+                reason = '云端 MySQL 连接中断或超时'
+            elif code in (1044, 1045, 1142):
+                reason = '云端 MySQL 拒绝访问，请检查账号权限'
+            else:
+                reason = 'MySQL 数据读写失败'
+            raise StorageUnavailable('%s（错误码 %s）' % (reason, code if code is not None else '未知'),
+                                     mysql_code=code) from exc
         finally:
-            if db is not None:
-                db.close()
+            if db is not None and db.open:
+                with suppress(pymysql.MySQLError, OSError):
+                    db.close()
 
     def create_batch(self, batch_id, entries):
         """整批原子创建，并锁定 SN，防止多台 PC 并发启动同一设备。"""
@@ -119,7 +141,7 @@ class Repository:
         with self.connection() as db:
             replacements = {}
             for run_id, device, plan in sorted(entries, key=lambda entry: entry[1]['sn']):
-                db.execute('INSERT IGNORE INTO master_aging_device (sn) VALUES (%s)', (device['sn'],))
+                db.execute(self.insert_device, (device['sn'],))
                 db.execute('SELECT run_id FROM master_aging_device WHERE sn=%s FOR UPDATE', (device['sn'],))
                 previous = db.fetchone()['run_id']
                 if previous:
@@ -162,19 +184,19 @@ class Repository:
             status = merge_run_status(previous, status)
             db.execute('UPDATE master_aging_run SET state=%s,result=%s,run_status=%s WHERE run_id=%s',
                        (status['state'], status.get('result'), encode(status), run_id))
-            for key, item in status.get('items', {}).items():
-                db.execute('''INSERT INTO master_aging_item_run (run_id,item,result,payload) VALUES (%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE result=VALUES(result),payload=VALUES(payload)''',
-                    (run_id, key, item.get('result'), encode(item)))
-            for target, ledger in status.get('write_ledger', {}).items():
-                db.execute('''INSERT INTO master_aging_ledger (run_id,target,payload) VALUES (%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE payload=VALUES(payload)''', (run_id, target, encode(ledger)))
+            self._write_items(db, run_id, status)
             message = '%s result=%s seq=%s %s' % (status['state'], status.get('result'), status.get('seq'),
                 status.get('error') or status.get('connection_error') or status.get('environment_message') or '')
             if log_transition:
                 db.execute('INSERT INTO master_aging_ctrl_log (run_id,created_at,message) VALUES (%s,%s,%s)',
                            (run_id, utc_now(), message))
         return status
+
+    def _write_items(self, db, run_id, status):
+        for key, item in status.get('items', {}).items():
+            db.execute(self.upsert_item, (run_id, key, item.get('result'), encode(item)))
+        for target, ledger in status.get('write_ledger', {}).items():
+            db.execute(self.upsert_ledger, (run_id, target, encode(ledger)))
 
     def request_stop(self, run_id):
         """准备阶段也可随时登记停止，实际启动者在启动前消费此请求。"""
@@ -213,8 +235,8 @@ class Repository:
 
     def claim(self, run_id, controller_id):
         with self.connection() as db:
-            db.execute('''UPDATE master_aging_run
-                SET controller_id=%s,lease_until=DATE_ADD(UTC_TIMESTAMP(),INTERVAL 5 MINUTE)
+            db.execute(f'''UPDATE master_aging_run
+                SET controller_id=%s,lease_until={self.lease}
                 WHERE run_id=%s AND (controller_id IS NULL OR controller_id=%s OR lease_until<UTC_TIMESTAMP())''',
                 (controller_id, run_id, controller_id))
             # MySQL 可把同秒内的续租认作未改变，不能只看 affected_rows。
@@ -361,6 +383,7 @@ class Repository:
             if not db.fetchone():
                 raise ValueError('运行不存在')
             db.execute('DELETE FROM master_aging_file_chunk WHERE run_id=%s AND name=%s', (run_id, name))
+            chunks = []
             while True:
                 chunk = stream.read(32 * 1024)
                 if not chunk:
@@ -369,8 +392,13 @@ class Repository:
                 if size > 128 * 2**20:
                     raise ValueError('设备附件超过 128 MiB：' + name)
                 checksum.update(chunk)
-                db.execute('INSERT INTO master_aging_file_chunk (run_id,name,part,content) VALUES (%s,%s,%s,%s)', (run_id, name, part, base64.b64encode(chunk).decode('ascii')))
+                chunks.append((run_id, name, part, base64.b64encode(chunk).decode('ascii')))
                 part += 1
+                if len(chunks) == 20:
+                    db.executemany('INSERT INTO master_aging_file_chunk (run_id,name,part,content) VALUES (%s,%s,%s,%s)', chunks)
+                    chunks.clear()
+            if chunks:
+                db.executemany('INSERT INTO master_aging_file_chunk (run_id,name,part,content) VALUES (%s,%s,%s,%s)', chunks)
             db.execute('''INSERT INTO master_aging_artifact (run_id,name,size,sha256) VALUES (%s,%s,%s,%s)
                 ON DUPLICATE KEY UPDATE size=VALUES(size),sha256=VALUES(sha256)''', (run_id, name, size, checksum.hexdigest()))
 
@@ -390,3 +418,50 @@ class Repository:
             if len(content) != metadata['size'] or hashlib.sha256(content).hexdigest() != metadata['sha256']:
                 raise ValueError('附件校验失败')
             return content
+
+    def import_history(self, row, records, logs, revision):
+        """按运行原子导入已结束的本地历史，不接管云端设备，也不触发补采。"""
+        run_id, batch_id = row['run_id'], row['batch_id']
+        if row['state'] not in ('FINISHED', 'BLOCKED') or not run_account(row) or uses_vsm(row):
+            raise ValueError('仅允许导入已结束的本地运行')
+        status = json.loads(row['status'])
+        status['local_import'] = {'revision': revision, 'evidence_complete': bool(row['sync_complete'])}
+        with self.connection() as db:
+            db.execute(self.insert_batch,
+                       (batch_id, row['created_at']))
+            db.execute('SELECT batch_id FROM master_aging_batch WHERE batch_id=%s FOR UPDATE', (batch_id,))
+            if not db.fetchone():
+                raise ValueError('云端批次创建失败')
+            db.execute('SELECT * FROM master_aging_run WHERE run_id=%s FOR UPDATE', (run_id,))
+            old = db.fetchone()
+            if old:
+                marker = json.loads(old['run_status']).get('local_import')
+                if (not marker or old['batch_id'] != batch_id or old['sn'] != row['sn']
+                        or run_account(old) != run_account(row) or not old['sync_complete']
+                        or old['state'] not in ('FINISHED', 'BLOCKED') or marker['revision'] > revision):
+                    raise ValueError('云端已有不同的运行，已取消覆盖')
+                if marker['revision'] == revision:
+                    return
+                # 本机重新补采过，只更新同一来源的历史快照。
+                for table in ('record', 'ctrl_log', 'item_run', 'ledger'):
+                    db.execute('DELETE FROM master_aging_' + table + ' WHERE run_id=%s', (run_id,))
+                db.execute('''UPDATE master_aging_run SET ip=%s,state=%s,result=%s,snapshot=%s,
+                           run_status=%s,manifest=%s,record_offset=%s WHERE run_id=%s''',
+                           (row['ip'], row['state'], row['result'], row['snapshot'], encode(status),
+                            row['manifest'], row['record_offset'], run_id))
+            else:
+                db.execute(self.insert_device, (row['sn'],))
+                db.execute('''INSERT INTO master_aging_run
+                    (run_id,batch_id,sn,ip,created_at,state,result,snapshot,run_status,manifest,record_offset,sync_complete)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,1)''',
+                    (run_id, batch_id, row['sn'], row['ip'], row['created_at'], row['state'], row['result'],
+                     row['snapshot'], encode(status), row['manifest'], row['record_offset']))
+            self._write_items(db, run_id, status)
+            if any(record.get('run_id') != run_id for record in records):
+                raise ValueError('压缩包采样归属不一致')
+            if records:
+                db.executemany('INSERT INTO master_aging_record (run_id,seq,kind,payload) VALUES (%s,%s,%s,%s)',
+                               [(run_id, r['seq'], r['kind'], encode(r)) for r in records])
+            if logs:
+                db.executemany('INSERT INTO master_aging_ctrl_log (run_id,created_at,message) VALUES (%s,%s,%s)',
+                               [(run_id, log['created_at'], log['message']) for log in logs])

@@ -37,3 +37,31 @@ class LoginDialog(QDialog):
             return
         self.password.clear()
         self.accept()
+
+
+def choose_storage():
+    """在第一次连接 MySQL 之前提供离线入口。"""
+    from PyQt5.QtWidgets import QMessageBox
+    from ..infrastructure.local_repository import LocalRepository
+    from ..infrastructure.repository import Repository
+
+    box = QMessageBox()
+    box.setWindowTitle('主控设备老化工具')
+    box.setText('选择老化数据的保存方式')
+    box.setInformativeText('云端老化沿用生产和质检模式。\n本地老化需登录账号，只使用局域网，完成后可手动上传。')
+    cloud = box.addButton('云端老化', QMessageBox.AcceptRole)
+    local = box.addButton('本地老化', QMessageBox.ActionRole)
+    box.addButton(QMessageBox.Cancel)
+    box.setDefaultButton(cloud)
+    while True:
+        box.exec_()
+        try:
+            if box.clickedButton() == cloud:
+                return Repository()
+            if box.clickedButton() != local:
+                return None
+            dialog = LoginDialog()
+            if dialog.exec_() == QDialog.Accepted:
+                return LocalRepository(dialog.account)
+        except Exception as exc:
+            QMessageBox.warning(None, '无法打开老化数据', str(exc))

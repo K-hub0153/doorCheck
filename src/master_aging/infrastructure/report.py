@@ -1,4 +1,4 @@
-"""报告模板按需从 MySQL 取数渲染，所有输出保留在内存中。"""
+"""报告模板按需从当前仓储取数渲染。"""
 import base64
 import csv
 import io
@@ -192,29 +192,29 @@ def reduce_points(valid):
     return valid
 
 
+def chart_segments(points, gap_limit):
+    segments, segment = [], []
+    for x, y in points:
+        valid = finite_number(x) and finite_number(y)
+        if segment and (not valid or x <= segment[-1][0] or x - segment[-1][0] > gap_limit):
+            segments.append(reduce_points(segment))
+            segment = []
+        if valid:
+            segment.append((x, y))
+    if segment:
+        segments.append(reduce_points(segment))
+    return segments
+
+
 def comparison_chart(label, series):
     # 先按原始采样缺口分段，再保留桶内极值，避免降采样跨越缺失区间。
     prepared, legend = [], []
     for index, (name, points, gap_limit) in enumerate(series):
         color = CURVE_COLORS[index] if index < len(CURVE_COLORS) else 'hsl(%.1f,65%%,40%%)' % (index * 137.508 % 360)
-        segments, segment, valid, previous = [], [], [], None
-        for x, y in points:
-            if not finite_number(x) or not finite_number(y):
-                if segment:
-                    segments.append(segment)
-                    segment = []
-                previous = None
-                continue
-            if previous is not None and (x <= previous or x - previous > gap_limit):
-                segments.append(segment)
-                segment = []
-            segment.append((x, y))
-            valid.append((x, y))
-            previous = x
-        if segment:
-            segments.append(segment)
+        segments = points if gap_limit is None else chart_segments(points, gap_limit)
+        valid = [point for part in segments for point in part]
         if valid:
-            prepared.append((color, [reduce_points(part) for part in segments]))
+            prepared.append((color, segments))
             suffix = ' · 最小 %.3f / 最大 %.3f / 最新 %.3f' % (min(y for _, y in valid), max(y for _, y in valid), valid[-1][1])
         else:
             suffix = ' · 无有效采样'
@@ -247,7 +247,7 @@ def chart(label, points, gap_limit=40):
     return comparison_chart(label, [(label, [(x - origin, y) for x, y in points], gap_limit)])
 
 
-def render_execution_log(row, records):
+def render_execution_log(row, records, local=False):
     status = json.loads(row['status'])
     config = json.loads(row.get('snapshot') or '{}').get('items', {})
     stream = io.StringIO()
@@ -261,7 +261,10 @@ def render_execution_log(row, records):
                                       item_reason(key, item, records, config.get(key))))
         if item.get('argv'):
             stream.write('执行参数：' + json.dumps(item['argv'], ensure_ascii=False) + '\n')
-    stream.write('以下为云端事件及精简指标摘要，时间为 UTC，序号可能不连续。详细采样和工具输出保存在执行任务电脑的 logs/master_aging 目录。\n\n')
+    if local:
+        stream.write('以下为本机事件与指标摘要，时间为 UTC。完整记录见本地详细日志。\n\n')
+    else:
+        stream.write('以下为云端事件及精简指标摘要，时间为 UTC，序号可能不连续。详细采样和工具输出保存在执行任务电脑的 logs/master_aging 目录。\n\n')
     for record in sorted(records, key=lambda r: r['seq']):
         data = record['data']
         if data.get('reason') == GENERIC_MONITOR_REASON and data.get('item') in status.get('items', {}):
@@ -277,7 +280,7 @@ def execution_log(repository, run_id):
     row = repository.get(run_id)
     if not row:
         raise ValueError('运行不存在')
-    return render_execution_log(row, repository.records(run_id))
+    return render_execution_log(row, repository.records(run_id), getattr(repository, 'local', False))
 
 
 def render_metrics(records):
@@ -301,11 +304,13 @@ def render_metrics(records):
 
 
 @serialized
-def render_report(repository, run_id):
-    row = report_run(repository, run_id)
+def render_report(repository, run_id, *, archived_row=None, records=None):
+    local = getattr(repository, 'local', False)
+    row = archived_row or report_run(repository, run_id)
     run_id = row['run_id']
     status, snapshot = json.loads(row['status']), json.loads(row['snapshot'])
-    records = repository.records(run_id)
+    if records is None:
+        records = repository.records(run_id)
     items = status.get('items', {})
     reasons = {key: item_reason(key, item, records, snapshot.get('items', {}).get(key))
                for key, item in items.items()}
@@ -313,10 +318,13 @@ def render_report(repository, run_id):
     body = '<h1>主控设备老化报告</h1><p>SN：' + text(row['sn']) + ' · <b class="' + text(result) + '">' + text(result) + '</b></p>'
     body += '<div class="card">批次：' + text(row['batch_id']) + '<br>运行：' + text(run_id)
     body += '<br>质检账号：' + text(run_account(row) or 'None')
-    body += '<br>创建（北京时间）：' + text(local_time(row['created_at'])) + '<br>结束（北京时间）：' + text(local_time(status.get('finished_at'))) + '<br>状态：' + text(row['state']) + '<br>墙钟运行秒数：' + text(status.get('wall_s')) + '<br>数据存储：MySQL 集中存储</div>'
+    body += '<br>创建（北京时间）：' + text(local_time(row['created_at'])) + '<br>结束（北京时间）：' + text(local_time(status.get('finished_at'))) + '<br>状态：' + text(row['state']) + '<br>墙钟运行秒数：' + text(status.get('wall_s')) + '<br>数据存储：' + ('本机 SQLite' if local else 'MySQL 集中存储') + '</div>'
+    if status.get('local_import', {}).get('evidence_complete') is False or (local and
+            row['state'] in ('FINISHED', 'BLOCKED') and not row['sync_complete']):
+        body += '<p><b>本次归档时设备日志尚未收齐，报告仅包含已采集的数据。</b></p>'
     if status.get('interruption'):
         evidence = status['interruption']
-        explanation = ('云端已结束，设备端停止和清理均未确认。' if cloud_ended(status)
+        explanation = ('任务已结束，设备端停止和清理均未确认。' if cloud_ended(status)
                        else '实际中断时刻未知，结束时间为重连后的确认时间。')
         body += '<p>记录结束（北京时间）：' + text(local_time(evidence.get('detected_at'))) + '，最后记录（北京时间）：' + text(local_time(evidence.get('last_observed_at'))) + '。' + explanation + '离线期间不计入有效时长。</p>'
     for key in ('error', 'connection_error', 'safety_stop', 'attachment_error', 'evidence_error', 'report_error'):
@@ -329,7 +337,8 @@ def render_report(repository, run_id):
     body += '</table><p><small>CPU/DDR/存储等为合成负载。日志或时长不足不能判通过。</small></p>'
     curves = metric_curves(records)
     gap_limit = cloud_gap_limit(records, snapshot)
-    body += '<h2>采样曲线</h2><p>云端保留关键事件和精简指标；详细日志保存在执行任务电脑的 logs/master_aging 目录。</p><div class="grid">' + ''.join(chart(key, points, gap_limit) for key, points in curves.items()) + '</div>'
+    note = '采样与详细日志保存在本机。' if local else '云端保留关键事件和精简指标，详细日志保存在执行任务电脑。'
+    body += '<h2>采样曲线</h2><p>' + note + '</p><div class="grid">' + ''.join(chart(key, points, gap_limit) for key, points in curves.items()) + '</div>'
     body += event_timeline(records, reasons)
     for title, value in (('硬件与固件', status.get('hardware')), ('环境记录', snapshot.get('environment')),
                          ('电池阶段与积分', status.get('battery')), ('存储写入账本', status.get('write_ledger')),
@@ -337,7 +346,7 @@ def render_report(repository, run_id):
                          ('清理结果', {'confirmed': status.get('cleanup_confirmed'), 'errors': status.get('cleanup_errors')})):
         body += '<details class="card"><summary>' + text(title) + '</summary><pre>' + text(evidence_text(value)) + '</pre></details>'
     body += '<p><a href="metrics.csv">指标摘要 CSV</a> · <a href="records.json">事件与指标摘要 JSON</a> · <a href="summary.json">结论 JSON</a></p>'
-    body += '<h2>执行日志</h2><p><a href="execution.log">查看云端日志摘要</a>'
+    body += '<h2>执行日志</h2><p><a href="execution.log">查看执行日志</a>'
     body += ' · <a href="controller.log">连接与部署日志</a></p><ul>'
     for artifact in repository.artifacts(run_id):
         name = artifact['name']
@@ -347,22 +356,28 @@ def render_report(repository, run_id):
 
 
 @serialized
-def render_batch(repository, batch_id):
-    rows = report_rows(repository, batch_id=batch_id)
+def render_batch(repository, batch_id, *, archived_rows=None):
+    rows = archived_rows or report_rows(repository, batch_id=batch_id)
     if not rows:
         raise ValueError('批次不存在')
-    all_records = repository.records_for_runs([row['run_id'] for row in rows], kind='metric')
+    # 本地归档按设备读取并压缩绘图点，避免数百万条采样同时驻留内存。
+    local = getattr(repository, 'local', False)
+    all_records = None
     body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p><table><tr><th>SN</th><th>IP</th><th>质检账号</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
     totals = {}
     batch_curves = {label: [] for label in CURVE_LABELS}
+    if not local:
+        all_records = repository.records_for_runs([r['run_id'] for r in rows], kind='metric')
     for row in rows:
         snapshot = json.loads(row['snapshot'])
         environment = snapshot.get('environment', {})
-        records = all_records[row['run_id']]
+        records = (all_records[row['run_id']] if all_records is not None
+                   else repository.records(row['run_id'], kind='metric'))
         origin = records[0]['monotonic'] if records else 0
         gap_limit = cloud_gap_limit(records, snapshot)
         for label, points in metric_curves(records).items():
-            batch_curves[label].append((row['sn'], [(x - origin, y) for x, y in points], gap_limit))
+            relative_points = [(x - origin, y) for x, y in points]
+            batch_curves[label].append((row['sn'], chart_segments(relative_points, gap_limit), None))
         result = row['result'] or 'INCOMPLETE'
         totals[result] = totals.get(result, 0) + 1
         relative = '../../run/' + row['run_id'] + '/report.html'

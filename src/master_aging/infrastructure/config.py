@@ -38,15 +38,15 @@ def normalize_config(plan):
     return result
 
 
-def load_config():
-    with config_path().open(encoding='utf-8') as stream:
+def load_config(path=None):
+    with (path or config_path()).open(encoding='utf-8') as stream:
         result = yaml.safe_load(stream)
     return normalize_config(result)
 
 
-def save_config(plan):
+def save_config(plan, path=None):
     plan = validate_plan(normalize_config(plan))
-    path = config_path()
+    path = path or config_path()
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
