@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import partial
 import json
 import ipaddress
 import queue
@@ -28,12 +29,14 @@ TERMINAL = ('FINISHED', 'BLOCKED')
 
 class RunService:
     """每个设备一条串行控制通道；跨设备并行，事件通过线程安全队列交给 GUI。"""
-    def __init__(self, repository, transport_factory=create_transport, local_logs=None):
+    def __init__(self, repository, transport_factory=None, local_logs=None):
         self.repository = repository
         self.local_account = getattr(repository, 'local_account', None)
         self.local_logs = local_logs or (repository.local_logs if self.local_account else LocalLogs())
         self._cloud_status = {}
         self.controller_id = new_id()
+        if transport_factory is None:
+            transport_factory = partial(create_transport, local=True) if self.local_account else create_transport
         self.transport_factory = transport_factory
         self.events = queue.Queue(maxsize=2048)
         self._lock = threading.Lock()

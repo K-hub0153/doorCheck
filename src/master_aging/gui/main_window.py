@@ -80,7 +80,7 @@ class MainWindow(QMainWindow):
         self.power_dialog.rejected.connect(self.defer_power_confirmation)
         self._build_ui()
         self.update_plan_summary()
-        self.discovery = Discovery()
+        self.discovery = Discovery(local=self.repository.local)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(400)
@@ -556,6 +556,7 @@ class MainWindow(QMainWindow):
             self.progress.show()
             self.log('开始子网扫描：' + (subnet or '自动识别局域网'))
             version = self.session_version
+            diagnostics = []
             def progress(scanned, total):
                 if version != self.session_version:
                     return
@@ -570,9 +571,10 @@ class MainWindow(QMainWindow):
             def complete(devices):
                 self.finish_scan()
                 self.scan_label.setText('扫描完成 · 发现 %s 台设备' % len(devices))
-                self.log('子网扫描完成，发现 %s 台设备' % len(devices))
+                summary = '，'.join(diagnostics)
+                self.log('子网扫描完成，发现 %s 台设备。%s' % (len(devices), summary))
                 if not devices:
-                    QMessageBox.information(self, '扫描结果', '未发现匹配的主控。无需外网，请检查所选网卡、局域网地址、SSH 服务和设备身份。')
+                    QMessageBox.information(self, '扫描结果', '未发现匹配的主控。\n' + summary)
                     return
                 dialog = DeviceSelectionDialog(devices, self)
                 if dialog.exec_() == QDialog.Accepted:
@@ -588,7 +590,7 @@ class MainWindow(QMainWindow):
                 self.finish_scan()
                 self.scan_label.setText('扫描失败，请重试')
                 self.error(exc)
-            self.job(lambda: self.discovery.scan(subnet, progress), complete, failed)
+            self.job(lambda: self.discovery.scan(subnet, progress, report=diagnostics.append), complete, failed)
         except Exception as exc:
             self.finish_scan()
             self.error(exc)
@@ -612,7 +614,8 @@ class MainWindow(QMainWindow):
         self.log('正在读取设备信息：%s (%s)' % (device.get('sn', ''), ip))
         version = self.session_version
         def read():
-            transport = create_transport(device, progress=lambda message: self.job_messages.put((version, '%s：%s' % (ip, message))))
+            transport = self.service.transport_factory(device)
+            transport.progress = lambda message: self.job_messages.put((version, '%s：%s' % (ip, message)))
             try:
                 return dict(transport.probe(), ip=device['ip'])
             finally:

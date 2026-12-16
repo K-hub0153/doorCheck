@@ -13,6 +13,11 @@ from .offline_runtime import archive_path
 from ..infrastructure.config import ssh_settings
 
 REMOTE_ROOT = '/var/tmp/master-aging'
+LOCAL_AUTH_TIMEOUT = 30
+
+
+class SSHAuthenticationTimeout(TimeoutError):
+    """设备未在期限内返回认证结果，区别于明确拒绝登录。"""
 
 
 def agent_bundle():
@@ -39,9 +44,10 @@ def agent_bundle():
 
 class SSHTransport:
     """只执行有超时的短控制命令，SFTP 增量获取日志；不调用原产测初始化。"""
-    def __init__(self, device, settings=None, progress=None):
+    def __init__(self, device, settings=None, progress=None, *, local=False):
         self.device = device
         self.settings = settings if settings is not None else ssh_settings()
+        self.local = local
         self.progress = progress or (lambda message: None)
         self.cancelled = lambda: False
         self.deployment = []
@@ -58,14 +64,20 @@ class SSHTransport:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
             timeout = self.settings.get('timeout', 10)
+            # 断外网时设备端可能等待名称解析，仅延长认证等待，保留原 TCP 连接时限。
+            auth_timeout = max(timeout, LOCAL_AUTH_TIMEOUT) if self.local else timeout
             client.connect(hostname=self.device['ip'], port=self.device.get('port', 22),
                            username=self.settings.get('username', 'root'), password=self.settings.get('password'),
-                           timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
+                           timeout=timeout, banner_timeout=timeout, auth_timeout=auth_timeout,
                            look_for_keys=False, allow_agent=False)
             client.get_transport().set_keepalive(15)
             self.client = client
-        except Exception:
+        except Exception as exc:
             client.close()
+            # Paramiko 的认证超时和拒绝登录共用异常类型，仅转换明确的超时消息。
+            if (self.local and isinstance(exc, paramiko.AuthenticationException)
+                    and str(exc).rstrip('.').casefold() == 'authentication timeout'):
+                raise SSHAuthenticationTimeout('SSH 认证超时（%s 秒）' % auth_timeout) from exc
             raise
 
     def close(self):
