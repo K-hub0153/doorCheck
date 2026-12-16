@@ -1272,18 +1272,19 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"数据上传成功: {sn}")
 
-            # 提取磁盘大小：消息里按 NVMe > SATA > eMMC 列出内置盘，
-            # 第一个容量即主硬盘（U 盘已在硬盘检测里排除，不会取到它）
+            # 硬盘检测按 NVMe > SATA > eMMC 排序。只读主盘末尾的实测值，
+            # 避免把型号中的 100T 或固件版本当作容量。
             disk_size = None
             for record in records:
                 if record['sub_type'] == 'DISK' and record['results'] == 'PASS':
-                    remarks = record.get('remarks', '')
                     import re
-                    match = re.search(r'(\d+(?:\.\d+)?)\s*([TGMK])B?', remarks, re.IGNORECASE)
+                    remarks = record.get('remarks') or ''
+                    primary = re.split(r'(?<=\))\s*[,，]', remarks, maxsplit=1)[0]
+                    match = re.search(r'\((\d+(?:\.\d+)?\s*[TGMK]B?)(?:,\s*FW:[^)]*)?\)\s*$',
+                                      primary, re.IGNORECASE)
                     if match:
-                        raw_size = (match.group(1) + match.group(2)).upper()
-                        disk_size = self._format_disk_capacity(raw_size)
-                        break
+                        disk_size = self._format_disk_capacity(match.group(1))
+                    break
 
             # 打印标签（统一使用 universal_printer，支持 ZPL/TSPL 自动适配）
             print_success = self.universal_printer.print_label(sn, disk_size)
