@@ -3,12 +3,13 @@ from copy import deepcopy
 import ipaddress
 import json
 import queue
+import threading
 import time
 
 from PyQt5.QtCore import Qt, QTimer, QUrl, QSize
 from PyQt5.QtGui import QColor, QDesktopServices
-from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-                             QInputDialog, QLabel, QMainWindow, QMessageBox,
+from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
+                             QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
                              QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTabWidget,
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 from ..adapters.discovery import Discovery
@@ -71,6 +72,7 @@ class MainWindow(QMainWindow):
         self.recovering, self.recovery_checked, self.pending_stops = set(), set(), set()
         self.recovery_retry = {}
         self.scan_progress = queue.Queue(maxsize=1)
+        self.batch_cancel = None
         self.scanning = False
         self.closing = False
         self.detached = False
@@ -131,17 +133,35 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.hide()
         left_layout.addWidget(self.progress)
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(10, 0, 10, 0)
+        self.device_search = QLineEdit()
+        self.device_search.setPlaceholderText('搜索 SN / IP')
+        self.device_search.setClearButtonEnabled(True)
+        self.failed_first = QCheckBox('未通过置顶')
+        self.failed_first.setChecked(True)
+        self.failed_first.setToolTip('优先显示测试失败、预检未通过、配置校验失败或结果不完整的设备')
+        search_row.addWidget(self.device_search, 1)
+        search_row.addWidget(self.failed_first)
+        left_layout.addLayout(search_row)
         selection_row = QHBoxLayout()
         selection_row.setContentsMargins(10, 0, 10, 0)
+        selection_row.setSpacing(5)
         self.button('全选', self.select_all, selection_row, 'secondary')
+        self.copy_all_button = self.button('全选复制 SN', self.copy_all_sn, selection_row, 'secondary')
+        self.copy_all_button.setToolTip('全选当前搜索结果并按列表顺序复制 SN，每行一个')
         self.button('清空选择', self.clear_selection, selection_row, 'secondary')
         self.button('删除选中', self.remove_selected, selection_row, 'danger')
+        for index in range(selection_row.count()):
+            selection_row.itemAt(index).widget().setStyleSheet('padding: 7px 4px;')
         left_layout.addLayout(selection_row)
         self.selection_label = QLabel('共 0 台 · 已选 0 台')
         self.selection_label.setObjectName('muted')
         self.selection_label.setContentsMargins(12, 0, 12, 0)
         left_layout.addWidget(self.selection_label)
         self.device_list = DeviceListPanel()
+        self.device_search.textChanged.connect(self.device_list.search)
+        self.failed_first.toggled.connect(self.device_list.set_failed_first)
         self.device_list.activated.connect(self.show_details)
         self.device_list.activated.connect(self.show_power_confirmation)
         self.device_list.selection_changed.connect(self.update_selection_count)
@@ -205,6 +225,8 @@ class MainWindow(QMainWindow):
                 buttons.append(button)
                 if text == '配置计划':
                     self.configure_button = button
+                if action == self.start:
+                    self.start_button = button
                 if text == '读取设备信息':
                     self.probe_button = button
                     button.setToolTip('读取设备 SN、机型、内存、存储和工具状态；开始老化时会自动读取。勾选可批量读取，未勾选时读取当前查看的设备。')
@@ -409,25 +431,43 @@ class MainWindow(QMainWindow):
         self.job(lambda: self.service.recover_device(requested, account=account, stop=stop_requested), completed, failed)
 
     def selected(self):
-        # 卡片增删会同步触发选择信号，只统计界面和数据中同时存在的设备。
-        return [self.devices[ip] for ip, card in self.device_list.cards.items()
-                if ip in self.devices and card.check.isChecked()]
+        # 搜索时批量操作仅作用于当前结果，保留隐藏卡片的勾选状态。
+        return [self.devices[card.ip] for card in self.device_list.visible_cards()
+                if card.ip in self.devices and card.check.isChecked()]
 
     def update_selection_count(self):
-        self.selection_label.setText('共 %s 台 · 已选 %s 台' % (len(self.devices), len(self.selected())))
+        matched = (' · 匹配 %s 台' % sum(1 for _ in self.device_list.visible_cards())
+                   if self.device_list.keyword else '')
+        self.selection_label.setText('共 %s 台%s · 已选 %s 台' % (len(self.devices), matched, len(self.selected())))
 
     def select_all(self):
-        for card in self.device_list.cards.values():
-            card.check.setChecked(True)
+        if self.batch_cancel is not None:
+            return
+        self.device_list.set_all_checked(True)
+
+    def copy_all_sn(self):
+        if self.batch_cancel is not None:
+            return
+        serials = [card.serial_number for card in self.device_list.visible_cards() if card.serial_number]
+        if not serials:
+            self.show_toast('当前列表没有可复制的 SN')
+            return
+        self.select_all()
+        QApplication.clipboard().setText('\n'.join(serials))
+        self.show_toast('已复制 %s 个 SN' % len(serials))
 
     def clear_selection(self):
-        for card in self.device_list.cards.values():
-            card.check.setChecked(False)
+        if self.batch_cancel is not None:
+            return
+        self.device_list.set_all_checked(False)
 
     def remove_selected(self):
         self.remove_devices([device['ip'] for device in self.selected()])
 
     def remove_devices(self, addresses):
+        if self.batch_cancel is not None:
+            self.show_toast('请等待新批次提交完成')
+            return
         if not addresses:
             self.show_toast('请勾选要删除的设备')
             return
@@ -635,11 +675,11 @@ class MainWindow(QMainWindow):
             self.error('读取 %s 设备信息失败：%s' % (ip, exc))
         self.job(read, completed, failed)
 
-    def apply_device_info(self, info):
+    def apply_device_info(self, info, recover=True):
         previous = next((d for d in self.devices.values() if d['sn'] == info['sn'] and is_vsm(d)), None)
         if previous:
             info = dict(info, ip=previous['ip'], transport='vsm')
-        self.found(dict(info, identity_source='serial_id', discovery_note='身份已读取'))
+        self.found(dict(info, identity_source='serial_id', discovery_note='身份已读取'), recover=recover)
         entry = self.devices[info['ip']]
         entry['hardware_text'] = info['chip'] + ' / ' + info['kernel']
         size = info.get('memory', {}).get('MemTotal', 0) / 2**30
@@ -657,7 +697,8 @@ class MainWindow(QMainWindow):
 
     def probe_selected(self):
         devices = self.selected()
-        if not devices and self.device_list.current_ip in self.devices:
+        if (not devices and self.device_list.current_ip in self.devices
+                and not self.device_list.cards[self.device_list.current_ip].isHidden()):
             devices = [self.devices[self.device_list.current_ip]]
         if not devices:
             QMessageBox.information(self, '读取设备信息', '请先添加设备，再点击设备卡片或勾选需要读取的设备。')
@@ -698,6 +739,9 @@ class MainWindow(QMainWindow):
         self.scan_label.setText('仅支持子网扫描 · 无需外网' if local else '自动识别本机局域网')
         if local:
             self.mode_label.setText('本地老化 · ' + self.account)
+            self.start_button.setText('开始新批次')
+            self.start_button.setToolTip('停止勾选设备上同账号的旧本地测试，按新计划重新计时，保留历史记录。\n'
+                                         '旧版本未区分来源，同账号的旧版云端质检任务也可能被停止。')
             self.storage_hint.setText('仅本机当前账号可见 · 批次结束自动打包 · 前往「归档与上传」手动同步')
             self.packages.bind(self.global_repository)
         else:
@@ -792,6 +836,7 @@ class MainWindow(QMainWindow):
         self.statuses.clear()
         # clear 仅在整个列表清空后通知选择变化，避免逐张删除时读取残留设备。
         self.device_list.clear()
+        self.device_search.clear()
         self.metrics.clear()
         self.metric_queries.clear()
         self.statistics.clear()
@@ -885,26 +930,76 @@ class MainWindow(QMainWindow):
                 self.configure()
                 if not self.plan_valid:
                     return
-            ids = self.service.start(deepcopy(devices), self.plan, account=self.account)
-            for run_id, device in zip(ids, devices):
-                for old_id, address in list(self.run_devices.items()):
-                    if address == device['ip']:
-                        self.run_devices.pop(old_id)
-                self.run_devices[run_id] = device['ip']
-                self.devices[device['ip']]['run_id'] = run_id
-                self.devices[device['ip']]['batch_id'] = self.service.batch_for_run(run_id)
-                self.statuses[run_id] = {'state': 'PREFLIGHT', 'items': {}, 'result': None}
-                self.update_device_card(run_id)
-                if self.device_list.current_ip == device['ip']:
-                    self.show_details(device['ip'])
-                self.device_list.cards[device['ip']].check.setChecked(False)
-            self.update_selection_count()
-            self.load_history()
-            self.log('已提交 %s 台设备，正在检查环境并自动部署缺失依赖，完成后开始老化' % len(ids))
+            devices = deepcopy(devices)
+            if not self.repository.local:
+                self.batch_started(devices, self.service.start(devices, self.plan, account=self.account))
+                return
+            if self.batch_cancel is not None or self.closing:
+                return
+            if self.scanning:
+                raise ValueError('请等待子网扫描完成后再启动新批次')
+            plan, account = deepcopy(self.plan), self.account
+            cancel = self.batch_cancel = threading.Event()
+            self.start_button.setEnabled(False)
+            self.start_button.setText('正在准备新批次…')
+            self.scan_button.setEnabled(False)
+            self.device_list.setEnabled(False)
+            self.device_search.setEnabled(False)
+            self.copy_all_button.setEnabled(False)
+            self.log('准备新批次，正在检查并停止所选 %s 台设备上的旧测试' % len(devices))
+
+            def reset():
+                self.batch_cancel = None
+                self.start_button.setEnabled(True)
+                self.start_button.setText('开始新批次')
+                self.scan_button.setEnabled(True)
+                self.device_list.setEnabled(True)
+                self.device_search.setEnabled(True)
+                self.copy_all_button.setEnabled(True)
+
+            def started(ids):
+                reset()
+                if cancel.is_set():
+                    for run_id in ids:
+                        self.service.stop(run_id, account=account)
+                self.batch_started(devices, ids, cancelled=cancel.is_set())
+
+            def failed(exc):
+                reset()
+                if cancel.is_set():
+                    self.log('已取消启动新批次')
+                else:
+                    self.error(exc)
+
+            self.job(lambda: self.service.start(devices, plan, account=account, cancel=cancel), started, failed)
         except Exception as exc:
             self.error(exc)
 
+    def batch_started(self, devices, ids, cancelled=False):
+        for run_id, device in zip(ids, devices):
+            for old_id, address in list(self.run_devices.items()):
+                if address == device['ip']:
+                    self.run_devices.pop(old_id)
+            self.run_devices[run_id] = device['ip']
+            self.devices[device['ip']]['run_id'] = run_id
+            self.devices[device['ip']]['batch_id'] = self.service.batch_for_run(run_id)
+            self.statuses.setdefault(run_id, {'state': 'PREFLIGHT', 'items': {}, 'result': None})
+            self.update_device_card(run_id)
+            if self.device_list.current_ip == device['ip']:
+                self.show_details(device['ip'])
+            self.device_list.cards[device['ip']].check.setChecked(False)
+        self.update_selection_count()
+        self.load_history()
+        if cancelled:
+            self.log('新批次已提交，已请求停止该批次的 %s 台设备' % len(ids))
+        else:
+            self.log('已提交 %s 台设备，正在检查环境并自动部署缺失依赖，完成后开始老化' % len(ids))
+
     def stop_selected(self):
+        if self.batch_cancel is not None:
+            self.batch_cancel.set()
+            self.log('正在取消启动新批次')
+            return
         devices = self.selected()
         if not devices:
             self.show_toast('请勾选需要停止的设备')
@@ -931,6 +1026,8 @@ class MainWindow(QMainWindow):
                 self.recover_device(device, force=True)
 
     def stop_all(self):
+        if self.batch_cancel is not None:
+            self.batch_cancel.set()
         self.service.shutdown(account=self.account)
         self.stop_devices(list(self.devices.values()))
         self.power_stopping.update(self.run_devices)
@@ -1043,16 +1140,27 @@ class MainWindow(QMainWindow):
         temps = list(latest.get('temperature_c', {}).values())
         remaining = ', '.join('%s %.0fm' % (ITEMS.get(key, key), max(0, item.get('planned_s', 0) - item.get('effective_s', 0)) / 60)
                               for key, item in status.get('items', {}).items() if item.get('result') is None)
-        temperature = ('%.1f℃' % max(temps)) if temps else '温度未采到'
-        busy = latest.get('cpu', {}).get('busy_pct')
-        busy_text = ('%.1f%%' % busy) if busy is not None else '未采到'
-        live = reason if status['state'] in ('DEPLOYING', 'READY', 'RECONNECTING', 'CONFIG_MISMATCH') else 'CPU %s · %s\n%s' % (busy_text, temperature, remaining)
+        if status['state'] == 'BLOCKED':
+            live = status.get('error') or reason or '预检未通过，请查看执行日志'
+        elif status['state'] in ('DEPLOYING', 'READY', 'RECONNECTING', 'CONFIG_MISMATCH', 'PREFLIGHT'):
+            live = reason or '正在检查老化环境'
+        elif not latest:
+            live = reason or ('等待首次采样' if status['state'] in ('RUNNING', 'WAIT_OPERATOR') else '')
+        else:
+            temperature = ('%.1f℃' % max(temps)) if temps else '温度未采到'
+            busy = latest.get('cpu', {}).get('busy_pct')
+            busy_text = ('%.1f%%' % busy) if busy is not None else '未采到'
+            live = 'CPU %s · %s\n%s' % (busy_text, temperature, remaining)
+        if not latest:
+            probe = (status.get('hardware') or {}).get('temperatures')
+            if probe:
+                live += '\n启动前探测温度 %.1f℃' % max(probe.values())
         if status.get('interruption'):
             live += '\n' + status['interruption']['reason']
         for key, item in status.get('items', {}).items():
             if item.get('result') in ('FAIL', 'INCOMPLETE', 'BLOCKED'):
                 live += '\n%s %s：%s' % (ITEMS.get(key, key), item['result'], item.get('stop_reason') or '未提供具体原因')
-        if status.get('storage_error'):
+        if status.get('storage_error') and status['storage_error'] != live.split('\n')[0]:
             live += '\n' + status['storage_error']
         battery = status.get('battery', {})
         pending = (run_id in self.power_submitted and self.service.batch_for_run(run_id) is not None
@@ -1372,7 +1480,7 @@ class MainWindow(QMainWindow):
                     self.power_dialog.set_submitting(batch_id, False,
                         '电源确认尚未送达设备：%s；检查连接权限后可重新点击确认。' % reason)
                 if status.get('hardware') and status['hardware'] != previous.get('hardware'):
-                    self.apply_device_info(dict(status['hardware'], ip=ip))
+                    self.apply_device_info(dict(status['hardware'], ip=ip), recover=False)
                 self.update_device_card(run_id)
                 if self.device_list.current_ip == ip:
                     self.show_details(ip)
@@ -1406,6 +1514,8 @@ class MainWindow(QMainWindow):
             self.refresh_power_confirmation()
             self.detached = box.clickedButton() == detach
             self.service.shutdown(detach=self.detached, account=self.account)
+        if self.batch_cancel is not None:
+            self.batch_cancel.set()
         if not self.service.busy(account=self.account):
             self.detached = True
             self.service.shutdown(detach=True)

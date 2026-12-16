@@ -24,6 +24,7 @@ from ..infrastructure.accounts import (DeviceOccupied, can_access_owner,
 
 MAX_STATUS_FAILURES = 3
 STOP_RESPONSE_TIMEOUT_S = 5
+BATCH_STOP_TIMEOUT_S = 60
 TERMINAL = ('FINISHED', 'BLOCKED')
 
 
@@ -65,14 +66,46 @@ class RunService:
             return owner == account == self.local_account
         return can_access_owner(owner, account)
 
-    def start(self, devices, plan, account=None):
+    def start(self, devices, plan, account=None, cancel=None):
         self._check_session(account, devices)
         if self.local_account and any(d.get('identity_source') != 'serial_id' for d in devices):
             raise ValueError('请先子网扫描并读取设备信息确认 SN')
         with self._recovery_lock:
-            return self._start(devices, plan, validate_account(account))
+            return self._start(devices, plan, validate_account(account), cancel)
 
-    def _start(self, devices, plan, account):
+    def _stop_previous_batch(self, devices, account, cancel):
+        """仅结束选中的 SN，旧批次按原流程收尾、归档。调用方持有 _recovery_lock。"""
+        selected = {device['sn']: device for device in devices}
+        addresses = {device['ip'] for device in devices}
+        pending = [row for row in self.repository.runs(unfinished=True)
+                   if row['sn'] in selected and row['state'] not in TERMINAL]
+        with self._lock:
+            if any(c['device']['ip'] in addresses and c['device']['sn'] not in selected
+                   for c in self.active.values()):
+                raise ValueError('所选地址仍被其他设备使用，请核对 SN 和地址')
+            for run_id, control in self.active.items():
+                if control['device']['sn'] in selected:
+                    self._request_stop(run_id, control)
+        for row in pending:
+            with self._lock:
+                active = row['run_id'] in self.active
+            if not active:
+                # 同一份本地库在工具重启后可能还没有监控线程，只发送停止并补采旧记录。
+                self._resume(row['run_id'], None, selected[row['sn']], True, account)
+        deadline = time.monotonic() + BATCH_STOP_TIMEOUT_S
+        while True:
+            if self.detaching.is_set() or (cancel and cancel.is_set()):
+                raise ValueError('新批次已取消')
+            with self._lock:
+                waiting = [c for c in self.active.values() if c['device']['sn'] in selected]
+            if not waiting:
+                return
+            if time.monotonic() >= deadline:
+                raise ValueError('旧批次尚未完成停止或收尾，新批次未启动：' +
+                                 '、'.join(c['device']['sn'] for c in waiting))
+            waiting[0]['future_done'].wait(0.2)
+
+    def _start(self, devices, plan, account, cancel=None):
         plan = deepcopy(validate_plan(plan))
         plan.pop('_access', None)
         plan.pop('max_parallel_devices', None)
@@ -87,6 +120,12 @@ class RunService:
             raise ValueError('不同 SN 不能指向同一个 IP')
         if self.detaching.is_set():
             raise ValueError('工具正在退出，不能开始新运行')
+        if self.local_account:
+            if cancel and cancel.is_set():
+                raise ValueError('新批次已取消')
+            # 卡片可能仍指向上一批，不能把旧运行编号带入新批次的设备快照。
+            devices = [{k: v for k, v in d.items() if k not in ('run_id', 'batch_id')} for d in devices]
+            self._stop_previous_batch(devices, account, cancel)
         with self._lock:
             busy = {s['device']['sn'] for s in self.active.values()}
             busy_addresses = {s['device']['ip'] for s in self.active.values()}
@@ -103,11 +142,13 @@ class RunService:
         for device in devices:
             snapshot = deepcopy(plan)
             if account is not None:
-                snapshot['_access'] = {'account': account, 'mode': 'quality'}
+                snapshot['_access'] = {'account': account, 'mode': 'local' if self.local_account else 'quality'}
             snapshot['software_version'] = '1.0.0'
             snapshot['config_hash'] = config_digest(snapshot)
             entries.append((new_id(), device, snapshot))
         # 数据库中整批提交成功后才允许部署设备。
+        if self.detaching.is_set() or (cancel and cancel.is_set()):
+            raise ValueError('新批次已取消')
         self.repository.create_batch(batch_id, entries)
         batch_pool = ThreadPoolExecutor(max_workers=len(devices), thread_name_prefix='aging-' + batch_id[:8])
         try:
@@ -618,6 +659,10 @@ class RunService:
                             if control['stop'].is_set() or self.detaching.is_set():
                                 raise DeploymentCancelled('环境准备期间已取消，未启动老化负载')
                             request = {'run_id': run_id, 'device': dict(device, fingerprint=info['fingerprint']), 'plan': plan}
+                            if self.local_account:
+                                request['local_batch_id'] = control['batch_id']
+                            else:
+                                request['cloud_batch_id'] = control['batch_id']
                             manifest = {'run_id': run_id, 'device': info,
                                 'created_at': utc_now(), 'config_hash': config_digest(plan), 'config_hash_version': 2, 'agent_sha256': transport.agent.rsplit('-', 1)[-1][:-4]}
                             self.local_logs.metadata(run_id, 'manifest.json', manifest)

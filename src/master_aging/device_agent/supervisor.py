@@ -24,6 +24,7 @@ from ..domain.policies import validate_plan
 from . import collectors, lte, recovery, runners
 
 ROOT = Path('/var/tmp/master-aging')
+PREVIOUS_RUN_TIMEOUT_S = 60
 
 
 def log_size_bytes(directory):
@@ -1069,6 +1070,65 @@ def read_run_status(directory, run_id):
     return status
 
 
+def stop_previous_run(lock, supervisor):
+    """只给持锁的本工具运行发送正常停止请求，不删除锁文件或直接终止进程。"""
+    lock.seek(0)
+    holder = json.load(lock)
+    old_id = holder['run_id']
+    directory = run_path(old_id)
+    if directory.is_symlink() or old_id == supervisor.request['run_id']:
+        raise ValueError('持锁任务目录或运行编号异常')
+    previous = json.loads((directory / 'request.json').read_text())
+    status = read_run_status(directory, old_id)
+    if (previous['run_id'] != old_id or holder['pid'] != status.get('pid')
+            or status.get('config_hash') != config_digest(previous['plan'])):
+        raise ValueError('持锁任务与设备运行记录不一致')
+    device = supervisor.request['device']
+    if (not device.get('fingerprint') or previous['device'].get('fingerprint') != device['fingerprint']
+            or previous['device']['sn'] != device['sn'] or collectors.read('/etc/serial-id') != device['sn']):
+        raise ValueError('旧任务与本次选中的设备身份不一致')
+    if status['state'] not in ('FINISHED', 'BLOCKED'):
+        # 旧版本的本地质检也使用 quality。仅兼容同账号，明确标记的云端运行不能由本地批次结束。
+        owner = previous['plan'].get('_access') or {}
+        if previous.get('cloud_batch_id') or owner.get('mode') not in ('local', 'quality'):
+            raise ValueError('设备正在执行云端或来源不明的任务，请在原工具中停止')
+        if not owner.get('account') or owner['account'] != supervisor.plan['_access'].get('account'):
+            raise ValueError('设备正在执行其他账号的任务，请由原账号停止')
+        if not status.get('agent_alive'):
+            raise ValueError('无法核实持锁任务的执行器')
+        atomic_json(directory / 'stop.json', {'utc': utc_now(), 'reason': '开始新批次',
+                                              'next_batch_id': supervisor.request['local_batch_id']})
+    return old_id
+
+
+def acquire_device(lock, supervisor):
+    """新批次等待旧任务释放同一把独占锁。等待期间不会停止后来抢先启动的任务。"""
+    previous = None
+    deadline = time.monotonic() + PREVIOUS_RUN_TIMEOUT_S
+    while True:
+        if (supervisor.directory / 'stop.json').exists():
+            supervisor.status.update(state='FINISHED', result='ABORTED', error='新批次已取消，未启动负载')
+            supervisor.save()
+            return False
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        if not previous:
+            if (not supervisor.request.get('local_batch_id')
+                    or supervisor.plan.get('_access', {}).get('mode') != 'local'):
+                raise ValueError('设备已有本工具的运行持有锁')
+            previous = stop_previous_run(lock, supervisor)
+            message = '正在停止旧老化任务，等待设备释放运行锁'
+            supervisor.status['environment_message'] = message
+            supervisor.emit('event', {'reason': message, 'previous_run_id': previous})
+            supervisor.save()
+        if time.monotonic() >= deadline:
+            raise ValueError('旧任务停止超时，设备仍被占用，本次未启动负载')
+        time.sleep(0.2)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=('probe', 'launch', 'run', 'status', 'stop', 'confirm'))
@@ -1102,11 +1162,13 @@ def main():
         supervisor = Supervisor(directory, json.loads((directory / 'request.json').read_text()))
         with (ROOT / 'device.lock').open('a+') as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                supervisor.status.update(state='BLOCKED', result='BLOCKED', error='设备已有本工具的运行持有锁')
+                if not acquire_device(lock, supervisor):
+                    return
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                supervisor.status.update(state='BLOCKED', result='BLOCKED', error='设备占用检查失败：' + str(exc))
                 supervisor.save()
                 return
+            supervisor.status.pop('environment_message', None)
             lock.seek(0)
             lock.truncate()
             lock.write(json.dumps({'run_id': args.run_id, 'pid': os.getpid(), 'owner': supervisor.plan.get('operator')}))

@@ -1,7 +1,7 @@
 """独立设备卡片：勾选用于批量操作，点击卡片用于查看详情。"""
 from datetime import datetime, timezone
 
-from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QSignalBlocker, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QProgressBar, QScrollArea, QToolButton,
                              QVBoxLayout, QWidget)
@@ -47,6 +47,7 @@ def action_icon(kind):
 
 class DeviceCard(QFrame):
     activated = pyqtSignal(str)
+    priority_changed = pyqtSignal()
     selection_changed = pyqtSignal()
     remove_requested = pyqtSignal(str)
     copied = pyqtSignal(str)
@@ -94,6 +95,7 @@ class DeviceCard(QFrame):
         self.freshness.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.freshness.hide()
         self.run_status = {}
+        self.failed = False
         self.live = QLabel('')
         for label in (self.address, self.hardware, self.storage, self.status, self.live):
             label.setTextFormat(Qt.PlainText)
@@ -133,14 +135,23 @@ class DeviceCard(QFrame):
             self.status.setText(device.get('discovery_note') or '待配置')
             self.progress_bar.hide()
             self.freshness.hide()
-            self.run_status = {}
+            self.set_run_status({})
+
+    def set_run_status(self, status):
+        self.run_status = status
+        failed = ('FAIL', 'BLOCKED', 'INCOMPLETE')
+        priority = (status.get('result') in failed or status.get('state') in ('BLOCKED', 'CONFIG_MISMATCH')
+                    or any(item.get('result') in failed for item in status.get('items', {}).values()))
+        if priority != self.failed:
+            self.failed = priority
+            self.priority_changed.emit()
 
     def copy_sn(self):
         QApplication.clipboard().setText(self.serial_number)
         self.copied.emit(self.serial_number)
 
     def update_status(self, status, live='', confirmation_pending=False):
-        self.run_status = status
+        self.set_run_status(status)
         state, result = status['state'], status.get('result')
         label = STATES.get(state, state)
         if confirmation_pending and state in ('RUNNING', 'WAIT_OPERATOR') and not result:
@@ -196,6 +207,8 @@ class DeviceListPanel(QScrollArea):
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.cards, self.current_ip = {}, None
+        self.keyword = ''
+        self.failed_first = True
         content = QWidget()
         self.cards_layout = QVBoxLayout(content)
         self.cards_layout.setContentsMargins(8, 8, 8, 8)
@@ -216,7 +229,52 @@ class DeviceListPanel(QScrollArea):
         message = '暂无设备\n\n点击「子网扫描」发现局域网设备'
         if not local:
             message += '\n或在 macOS 点击「手动添加」通过 VSM 接入'
-        self.empty.setText(message)
+        self.empty_message = message
+        self.update_empty()
+
+    def update_empty(self):
+        self.empty.setText('没有匹配的设备' if self.cards else self.empty_message)
+        self.empty.setVisible(not any(not card.isHidden() for card in self.cards.values()))
+
+    def matches(self, card):
+        return self.keyword in card.serial_number.casefold() or self.keyword in card.ip.casefold()
+
+    def search(self, text):
+        self.keyword = text.strip().casefold()
+        for card in self.cards.values():
+            card.setVisible(self.matches(card))
+        self.update_empty()
+        self.verticalScrollBar().setValue(0)
+        self.selection_changed.emit()
+
+    def visible_cards(self):
+        # 按界面顺序返回搜索结果，包括滚动区域外的设备。
+        for index in range(1, self.cards_layout.count() - 1):
+            card = self.cards_layout.itemAt(index).widget()
+            if not card.isHidden():
+                yield card
+
+    def set_all_checked(self, checked):
+        # 批量勾选只刷新一次计数，清空时同时清除被搜索隐藏的选择。
+        with QSignalBlocker(self):
+            for card in self.visible_cards() if checked else self.cards.values():
+                card.check.setChecked(checked)
+        self.selection_changed.emit()
+
+    def set_failed_first(self, enabled):
+        self.failed_first = enabled
+        self.reorder()
+        self.verticalScrollBar().setValue(0)
+
+    def reorder(self):
+        # 保留原始添加顺序，只在分组变化时移动已有卡片，保留勾选和当前详情。
+        cards = list(self.cards.values())
+        if self.failed_first:
+            cards.sort(key=lambda card: not card.failed)
+        for index, card in enumerate(cards, 1):
+            if self.cards_layout.itemAt(index).widget() is not card:
+                self.cards_layout.removeWidget(card)
+                self.cards_layout.insertWidget(index, card)
 
     def update_freshness(self):
         for card in self.cards.values():
@@ -225,16 +283,21 @@ class DeviceListPanel(QScrollArea):
     def upsert(self, device):
         ip = device['ip']
         if ip in self.cards:
-            self.cards[ip].update_device(device)
+            card = self.cards[ip]
+            card.update_device(device)
+            card.setVisible(self.matches(card))
+            self.update_empty()
             return
-        self.empty.hide()
         card = DeviceCard(device)
+        card.priority_changed.connect(self.reorder)
         card.activated.connect(self.activate)
         card.selection_changed.connect(self.selection_changed)
         card.remove_requested.connect(self.remove_requested)
         card.copied.connect(self.copied)
         self.cards[ip] = card
         self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
+        card.setVisible(self.matches(card))
+        self.update_empty()
         if self.current_ip is None:
             self.activate(ip)
 
@@ -250,7 +313,7 @@ class DeviceListPanel(QScrollArea):
             card.deleteLater()
         self.cards.clear()
         self.current_ip = None
-        self.empty.show()
+        self.update_empty()
         self.selection_changed.emit()
 
     def remove(self, ip):
@@ -261,5 +324,5 @@ class DeviceListPanel(QScrollArea):
             self.current_ip = None
             if self.cards:
                 self.activate(next(iter(self.cards)))
-        self.empty.setVisible(not self.cards)
+        self.update_empty()
         self.selection_changed.emit()
