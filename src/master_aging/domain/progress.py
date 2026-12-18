@@ -5,7 +5,7 @@ from .models import ITEM_LABELS as ITEMS, STORAGE_KEYS
 
 
 def aging_progress(status):
-    ratios, details = [], []
+    running, ended, details = [], [], []
     for key, item in status.get('items', {}).items():
         if item.get('result') == 'NOT_APPLICABLE':
             continue
@@ -22,14 +22,15 @@ def aging_progress(status):
                 rounds = target.get('planned_rounds', 0)
                 if rounds > 0:
                     ratio = min(ratio, max(0, min(1, target.get('completed_rounds', 0) / rounds)))
-        ratios.append(ratio)
+        (ended if item.get('result') else running).append(ratio)
         details.append('%s：有效 %.1f / %.1f 小时%s' % (
             ITEMS.get(key, key), max(0, effective) / 3600, planned / 3600,
             ' · ' + item['result'] if item.get('result') else ''))
-    if not ratios:
+    if not running and not ended:
         return None, ''
-    percent = 100 if status.get('result') == 'PASS' else min(99, int(min(ratios) * 100))
-    return percent, '按各项目进度的最低值显示；存储同时要求时长和全部盘校验轮数达标。\n' + '\n'.join(details)
+    ratio = min(running) if running else max(ended)
+    percent = 100 if status.get('result') == 'PASS' else min(99, int(ratio * 100))
+    return percent, '按未结束项目的最低进度显示，全部结束后显示最高进度。存储同时核对时长和校验轮数。\n' + '\n'.join(details)
 
 
 def storage_wait_text(item, target):

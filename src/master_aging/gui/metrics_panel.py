@@ -62,6 +62,8 @@ class MetricsPanel(QWidget):
             if record.get('kind') != 'metric':
                 continue
             data = dict(record.get('data') or {})
+            if 'lte' in data and 'cpu' not in data:
+                continue
             data.setdefault('sample_monotonic', record.get('monotonic'))
             # 旧版本云端曾每 5 分钟降采样；其间的正常间隔仍可连接。
             interval = record.get('cloud_metric_interval_s', 300)

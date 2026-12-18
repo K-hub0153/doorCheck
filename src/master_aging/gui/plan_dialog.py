@@ -5,7 +5,7 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QD
                              QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 from ..domain.models import ITEMS
-from ..domain.policies import validate_plan
+from ..domain.policies import DEFAULT_LTE_INTERVAL_S, DEFAULT_REVERSE_RETRIES, DEFAULT_SAMPLE_RETRIES, validate_plan
 from ..domain.diagnostics import lte_thresholds
 from ..infrastructure.config import save_config
 from .styles import STYLE
@@ -106,6 +106,9 @@ class PlanDialog(QDialog):
         execution = self.project_group(options, '数据采集')
         self.interval = self.integer(plan['sample_interval_s'], 1, 60)
         execution.addRow('数据采集间隔（秒）', self.interval)
+        self.retries = self.integer(plan.get('sample_retries', DEFAULT_SAMPLE_RETRIES), 1, 10)
+        execution.addRow('异常采样重试次数（电池除外）', self.retries)
+        self.settings_note(execution, '首次异常后按采集间隔复测，恢复后清零。安全保护、压测进程异常退出和数据校验错误立即处理。')
         cpu_form = self.project_group(options, 'CPU 负载', 'cpu')
         self.cpu_target = self.integer(plan['items']['cpu']['target_busy_pct'], 1, 100)
         cpu_form.addRow('忙碌率通过下限（%）', self.cpu_target)
@@ -146,11 +149,20 @@ class PlanDialog(QDialog):
         self.stop_current = self.decimal(battery['stop_current_ma'], 0, 100000)
         self.stop_samples = self.integer(battery['stop_confirm_samples'], 1, 60)
         self.read_failures = self.integer(battery['max_read_failures'], 1, 60)
+        tolerance = battery.get('reverse_tolerance_ma')
+        self.reverse_tolerance = self.decimal(-1 if tolerance is None else tolerance, -1, 32768)
+        self.reverse_tolerance.setSpecialValueText('自动')
+        battery_form.addRow('反向电流容差（mA）', self.reverse_tolerance)
+        self.reverse_retries = self.integer(battery.get('reverse_retries', DEFAULT_REVERSE_RETRIES), 1, 10)
+        battery_form.addRow('反向电流超差后复测次数', self.reverse_retries)
+        self.settings_note(battery_form, '自动按设计容量（mAh）数值的 1% 估算，容量不可用时取 50 mA。连续反向超差才判未完成。电流保护线独立生效。')
         battery_form.addRow('停止节点电流绝对值 ≤（mA）', self.stop_current)
         battery_form.addRow('停止节点连续确认样本数', self.stop_samples)
         battery_form.addRow('连续读取失败上限', self.read_failures)
         self.settings_note(battery_form, '停止节点仍需核验 SOC / 电池状态；固定时长模式持续监测至时长达标。')
         lte_form = self.project_group(options, '4G 信号预期下限', 'lte')
+        self.lte_interval = self.integer(plan['items']['lte'].get('sample_interval_s', DEFAULT_LTE_INTERVAL_S), 60, 3600)
+        lte_form.addRow('4G 检测间隔（秒）', self.lte_interval)
         limits = lte_thresholds(plan['items']['lte'])
         self.lte_fields = {}
         for key, label, low, high in (('rsrp', 'RSRP ≥（dBm）', -140, -44),
@@ -162,7 +174,7 @@ class PlanDialog(QDialog):
             widget.setValue(limits[key])
             self.lte_fields[key] = widget
             lte_form.addRow(label, widget)
-        self.settings_note(lte_form, '预检和运行期间使用同一门限；任一指标缺失或低于下限均不通过。')
+        self.settings_note(lte_form, '启动和到时均检测。正常时按 4G 间隔检测，异常时按数据采集间隔复测，不阻塞其他项目。')
         options.addStretch()
         protection = plan.get('protection', {})
         controls = QFormLayout(safety)
@@ -273,6 +285,8 @@ class PlanDialog(QDialog):
                 duration_min=(self.charge.value() + self.discharge.value()) * self.cycles.value(),
                 current_direction_confirmed=self.direction.isChecked(), completion_mode=self.completion.currentData())
             plan['sample_interval_s'] = self.interval.value()
+            plan['sample_retries'] = self.retries.value()
+            plan['items']['lte']['sample_interval_s'] = self.lte_interval.value()
             plan['max_sample_gap_s'] = max(plan['max_sample_gap_s'], self.interval.value() * 2)
             plan['items']['cpu']['target_busy_pct'] = self.cpu_target.value()
             plan['items']['cpu']['grace_s'] = self.cpu_grace.value()
@@ -280,6 +294,8 @@ class PlanDialog(QDialog):
             plan['items']['ddr']['reserve_mib'] = self.ddr_reserve.value()
             plan['items']['lte']['thresholds'] = {key: widget.value() for key, widget in self.lte_fields.items()}
             plan['items']['battery'].update(stop_current_ma=self.stop_current.value(),
+                reverse_retries=self.reverse_retries.value(),
+                reverse_tolerance_ma=None if self.reverse_tolerance.value() < 0 else self.reverse_tolerance.value(),
                 stop_confirm_samples=self.stop_samples.value(), max_read_failures=self.read_failures.value())
             for key, fields in self.storage_fields.items():
                 storage = plan['items'][key]

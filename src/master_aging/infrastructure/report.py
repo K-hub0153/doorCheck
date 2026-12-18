@@ -84,6 +84,9 @@ def event_summary(record):
             data.get('target', ''), data.get('round', ''), data.get('written_bytes', ''), data.get('verified_bytes', ''))
     if data.get('error'):
         return item or '整机', '执行异常', data['error']
+    if data.get('stage') in ('sample_retry', 'sample_recovered'):
+        title = '采样恢复' if data['stage'] == 'sample_recovered' else '采样异常，等待复测'
+        return item, title, data['reason']
     if data.get('stage') == 'preflight':
         return item, '预检通过' if data.get('result') == 'PASS' else '预检未通过', data.get('reason', '')
     result = data.get('result')
@@ -159,6 +162,8 @@ def metric_curves(records):
         if record['kind'] != 'metric':
             continue
         data = record['data']
+        if 'lte' in data and 'cpu' not in data:
+            continue
         battery = data.get('battery', {})
         temps = [v for v in data.get('temperature_c', {}).values() if finite_number(v)]
         values = (data.get('cpu', {}).get('busy_pct'), max(temps) if temps else None,

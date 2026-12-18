@@ -5,6 +5,20 @@ import re
 from .models import ITEMS, ITEM_LABELS, STORAGE_KEYS
 from .diagnostics import lte_thresholds
 
+DEFAULT_SAMPLE_RETRIES = 3
+DEFAULT_REVERSE_RETRIES = 5
+DEFAULT_LTE_INTERVAL_S = 300
+
+
+def reverse_tolerance_ma(config, initial):
+    """SBS 1.1 §5.1.11 的瞬时电流精度用于方向容差，不改变保护线或停止节点。"""
+    if config.get('reverse_tolerance_ma') is not None:
+        return config['reverse_tolerance_ma']
+    design = initial.get('raw', {}).get('design')
+    if initial.get('capacity_unit') == 'mAh' and isinstance(design, int) and 0 < design < 65535:
+        return design * 0.01
+    return 50.0
+
 
 def number(value, low, high, name, integer=False):
     if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -33,6 +47,7 @@ def validate_plan(plan):
         if key != 'battery':
             number(items[key].get('duration_min'), 1, 43200, ITEM_LABELS[key] + '分钟数', True)
     number(plan.get('sample_interval_s'), 1, 60, '采样间隔', True)
+    number(plan.get('sample_retries', DEFAULT_SAMPLE_RETRIES), 1, 10, '异常采样重试次数', True)
     number(plan.get('min_free_space_mib'), 64, 1048576, '最小剩余空间 MiB', True)
     number(plan.get('max_log_mib'), 8, 4096, '日志上限 MiB', True)
     number(plan.get('max_sample_gap_s'), plan['sample_interval_s'] * 2, 600, '最大采样缺口秒数')
@@ -68,12 +83,13 @@ def validate_plan(plan):
             raise ValueError('首期存储校验要求已验证的 direct I/O，不自动降级为缓存模式')
     if 'lte' in enabled:
         lte = items['lte']
+        number(lte.get('sample_interval_s', DEFAULT_LTE_INTERVAL_S), 60, 3600, '4G 采样间隔（秒）', True)
         limits = lte.get('thresholds', {})
         if not isinstance(limits, dict) or set(limits) - {'rsrp', 'rsrq', 'sinr'}:
             raise ValueError('4G 信号门限必须包含 RSRP、RSRQ、SINR 数值')
         for key, low, high in (('rsrp', -140, -44), ('rsrq', -40, 0), ('sinr', -30, 50)):
             number(lte_thresholds(lte)[key], low, high, '4G ' + key.upper() + ' 下限')
-        # 留空使用内置模组表；运行时核验串口占用，不要求蜂窝联网配置。
+        # 留空使用内置模组表，运行时直接尝试打开对应的 AT 口。
         port = lte.get('at_port')
         if port not in (None, '') and (not isinstance(port, str) or not re.fullmatch(r'/dev/tty(?:USB|ACM)\d+', port)):
             raise ValueError('4G AT 口必须为 /dev/ttyUSB数字 或 /dev/ttyACM数字，留空自动识别')
@@ -86,6 +102,9 @@ def validate_plan(plan):
         number(battery.get('duration_min'), 1, 2 * 43200 * 1000, '电池分钟数', True)
         number(battery.get('cycles'), 1, 1000, '电池循环数', True)
         number(battery.get('stop_current_ma'), 0, 100000, '电池停止电流 mA')
+        number(battery.get('reverse_retries', DEFAULT_REVERSE_RETRIES), 1, 10, '电池反向电流复测次数', True)
+        if battery.get('reverse_tolerance_ma') is not None:
+            number(battery['reverse_tolerance_ma'], 0, 32768, '电池反向电流容差 mA')
         for key in ('stop_confirm_samples', 'max_read_failures'):
             number(battery.get(key), 1, 60, key, True)
         if battery.get('completion_mode') not in ('fixed_duration', 'stop_node'):

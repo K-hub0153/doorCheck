@@ -4,7 +4,6 @@ import os
 import select
 import termios
 import time
-from pathlib import Path
 
 from ..domain.diagnostics import lte_scope, lte_thresholds, monitor_reason
 
@@ -23,16 +22,7 @@ def at(fd, text):
 
 
 def read_at(port, text):
-    port = os.path.realpath(port)
-    for process in Path('/proc').glob('[0-9]*'):
-        if process.name == str(os.getpid()):
-            continue
-        for descriptor in (process / 'fd').glob('*'):
-            try:
-                if os.path.realpath(str(descriptor)) == port:
-                    raise RuntimeError('诊断 AT 口正被 PID %s 使用，不抢占现有服务' % process.name)
-            except OSError:
-                continue
+    # 直接访问目标串口，打开、加锁或通信异常统一交给采样流程处理。
     fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     original = None
     try:
@@ -90,14 +80,14 @@ def sample(settings):
         # ATI 未识别时，按各厂商端口和响应格式依次试读。
         for candidate in modules:
             decoded = read_signal(candidate)
-            if decoded.ok:
+            if decoded.ok or 'NO SERVICE' in decoded.reason or '未注册到网络' in decoded.reason:
                 spec = candidate
                 break
             raw['attempts'][-1]['reason'] = decoded.reason
         if spec is None:
             reasons = ['%s: %s' % (a['module'], a.get('error') or a['reason'])
                        for a in raw['attempts']]
-            result['reason'] = '模组厂商识别失败（' + '; '.join(reasons) + '）'
+            result['reason'] = '未取得有效 4G 数据（' + '; '.join(reasons) + '）'
             return result
         note = 'ATI 未识别，按响应格式判定'
     values = {m.key: m.value for m in decoded.metrics}

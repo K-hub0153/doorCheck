@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import yaml
-from ..domain.policies import validate_plan
+from ..domain.policies import DEFAULT_LTE_INTERVAL_S, DEFAULT_REVERSE_RETRIES, DEFAULT_SAMPLE_RETRIES, validate_plan
 from ..domain.storage import storage_defaults
 
 
@@ -23,6 +23,13 @@ def normalize_config(plan):
     """迁移旧配置；历史运行快照保持原样，用于核验和补采。"""
     result = deepcopy(plan)
     result.pop('max_parallel_devices', None)
+    result.setdefault('sample_retries', DEFAULT_SAMPLE_RETRIES)
+    items = result.get('items', {})
+    if 'lte' in items:
+        items['lte'].setdefault('sample_interval_s', DEFAULT_LTE_INTERVAL_S)
+    if 'battery' in items:
+        items['battery'].setdefault('reverse_tolerance_ma', None)
+        items['battery'].setdefault('reverse_retries', DEFAULT_REVERSE_RETRIES)
     if result.get('schema_version') == 1 and 'storage' in result.get('items', {}):
         # 只迁移本机下一次启动的计划；历史数据库快照绝不迁移。
         legacy = result['items'].pop('storage')

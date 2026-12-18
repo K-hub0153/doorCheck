@@ -1,5 +1,6 @@
 schema_version: 2
 sample_interval_s: 30
+sample_retries: 3
 max_sample_gap_s: 120
 min_free_space_mib: 2048
 max_log_mib: 1024
@@ -41,6 +42,7 @@ items:
     direct: true
   lte:
     enabled: true
+    sample_interval_s: 300
     duration_min: 4320
     at_port: ''
     thresholds:
@@ -57,6 +59,8 @@ items:
     configure_shutdown: false
     current_direction_confirmed: false
     stop_current_ma: 50.0
+    reverse_tolerance_ma: null
+    reverse_retries: 5
     stop_confirm_samples: 6
     max_read_failures: 3
 protection:

@@ -96,16 +96,22 @@ class SystemCollector:
         self.kernel_log.close()
 
     def sample(self):
-        values = [int(v) for v in read('/proc/stat').splitlines()[0].split()[1:9]]
         cpu = {'busy_pct': None, 'user_pct': None, 'system_pct': None, 'iowait_pct': None}
-        if self.previous_cpu:
+        fields = read('/proc/stat').partition('\n')[0].split()
+        values = None
+        if fields[:1] == ['cpu'] and len(fields) >= 9 and all(v.isdecimal() for v in fields[1:9]):
+            values = [int(v) for v in fields[1:9]]
+        else:
+            cpu['error'] = '未获取完整的 /proc/stat CPU 计数'
+        if self.previous_cpu and values:
             delta = [a - b for a, b in zip(values, self.previous_cpu)]
             total = sum(delta)
             if total > 0:
                 cpu = {'busy_pct': (total - delta[3] - delta[4]) * 100.0 / total,
                        'user_pct': (delta[0] + delta[1]) * 100.0 / total,
                        'system_pct': delta[2] * 100.0 / total, 'iowait_pct': delta[4] * 100.0 / total}
-        self.previous_cpu = values
+        if values:
+            self.previous_cpu = values
         freq = {p: read(p) for p in glob.glob('/sys/devices/system/cpu/cpufreq/policy*/scaling_cur_freq')}
         return {'sample_monotonic': time.monotonic(), 'sample_utc': datetime.now(timezone.utc).isoformat(),
                 'cpu': cpu, 'temperature_c': temperatures(), 'memory': memory(),

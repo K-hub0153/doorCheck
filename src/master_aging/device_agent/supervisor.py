@@ -20,7 +20,8 @@ import time
 from ..domain.models import conclusion, config_digest, utc_now, STORAGE_KEYS, storage_configs
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import lte_scope, monitor_reason
-from ..domain.policies import validate_plan
+from ..domain.policies import (DEFAULT_LTE_INTERVAL_S, DEFAULT_REVERSE_RETRIES, DEFAULT_SAMPLE_RETRIES,
+                               reverse_tolerance_ma, validate_plan)
 from . import collectors, lte, recovery, runners
 
 ROOT = Path('/var/tmp/master-aging')
@@ -85,6 +86,28 @@ def ddr_allocation(memory, config):
         raise ValueError('DDR 可分配内存 %.1f MiB，至少需要 16 MiB；系统可用 %.1f MiB，需保留 %.1f MiB' %
                          (allocation / 2**20, available / 2**20, reserve / 2**20))
     return {'bytes': allocation, 'available_bytes': available, 'reserve_bytes': reserve}
+
+
+def battery_violations(sample, phase, protection):
+    # 即使部分寄存器缺失，已读到的越限值也须立即触发保护。
+    current, voltage, temperature = sample.get('current_ma'), sample.get('voltage_mv'), sample.get('temperature_c')
+    limits = protection.get('battery_%s_temperature_range_c' % phase)
+    minimum = protection.get('battery_min_voltage_mv')
+    maximum = protection.get('battery_max_voltage_mv')
+    max_current = protection.get('battery_max_abs_current_ma')
+    min_soc = protection.get('discharge_min_soc_pct')
+    violations = []
+    if limits is not None and temperature is not None and not limits[0] <= temperature <= limits[1]:
+        violations.append('温度 %.1f ℃，允许 %.1f～%.1f ℃' % (temperature, *limits))
+    if minimum is not None and voltage is not None and voltage < minimum:
+        violations.append('电压 %s mV，低于下限 %s mV' % (voltage, minimum))
+    if maximum is not None and voltage is not None and voltage > maximum:
+        violations.append('电压 %s mV，高于上限 %s mV' % (voltage, maximum))
+    if max_current is not None and current is not None and abs(current) > max_current:
+        violations.append('电流 %s mA，绝对值超过上限 %s mA' % (current, max_current))
+    if min_soc is not None and sample.get('soc_pct') is not None and phase == 'discharge' and sample['soc_pct'] <= min_soc:
+        violations.append('SOC %s%%，达到放电停止线 %s%%' % (sample['soc_pct'], min_soc))
+    return violations
 
 
 def preflight(plan, expected, emit=None, current_run_id=None):
@@ -160,20 +183,25 @@ def preflight(plan, expected, emit=None, current_run_id=None):
         if not info['tools']['i2cget']:
             raise ValueError('设备缺少 i2cget')
         info['battery_bus'] = 2 if info['chip'] == 'hisi' else 0
-        info['battery_initial'] = collectors.battery_sample(info['battery_bus'])
+        # 负载启动前必须确认保护数据可读。
+        limit = int(items['battery']['max_read_failures'])
+        phase = 'charge' if items['battery']['charge_duration_min'] else 'discharge'
+        for attempt in range(1, limit + 1):
+            initial = info['battery_initial'] = collectors.battery_sample(info['battery_bus'])
+            violations = battery_violations(initial, phase, plan.get('protection', {}))
+            if violations:
+                raise ValueError('电池预检保护：' + '；'.join(violations))
+            if initial['valid']:
+                if attempt > 1 and emit:
+                    emit('event', {'item': 'battery', 'stage': 'sample_recovered', 'reason': '电池预检读取恢复'})
+                break
+            detail = '；'.join('%s: %s' % pair for pair in initial.get('errors', {}).items())
+            reason = '电池必读寄存器读取失败: ' + (detail or '温度/电压/电流/SOC 数据缺失')
+            if attempt == limit:
+                raise ValueError(reason)
+            if emit:
+                emit('event', {'item': 'battery', 'stage': 'sample_retry', 'reason': reason, 'battery': initial})
         info['battery_identity'] = collectors.battery_identity(info['battery_bus'])
-        if not info['battery_initial']['valid']:
-            detail = '；'.join('%s: %s' % pair for pair in info['battery_initial'].get('errors', {}).items())
-            raise ValueError('电池必读寄存器读取失败: ' + (detail or '温度/电压/电流/SOC 数据缺失'))
-    if items['lte']['enabled']:
-        result = lte.sample(items['lte'])
-        if emit:
-            emit('event', {'item': 'lte', 'stage': 'preflight',
-                           'result': 'PASS' if result['ok'] else 'BLOCKED',
-                           'reason': result.get('reason') or '4G 预检通过', 'lte': result})
-        if not result['ok']:
-            raise ValueError('4G 预检失败: ' + (result.get('reason') or '无法获取有效信号'))
-        info['lte_initial'] = result
     free = shutil.disk_usage(ROOT).free / 2**20
     if free < plan['min_free_space_mib']:
         raise ValueError('设备日志目录 %s 剩余 %.1f MiB，要求至少 %s MiB' %
@@ -214,6 +242,7 @@ class Supervisor:
         self.previous_battery = None
         self.battery_timing_anchor = None
         self.timed_out = set()
+        self.retry_limit = int(self.plan.get('sample_retries', DEFAULT_SAMPLE_RETRIES))
 
     @state_locked
     def save(self):
@@ -472,12 +501,17 @@ class Supervisor:
                     if not self.reserve(name, overhead, overhead=True):
                         raise ValueError('无法预留存储日志和元数据预算')
             elif key == 'battery':
+                item['reverse_tolerance_ma'] = reverse_tolerance_ma(config, self.info.get('battery_initial', {}))
+                item['retry_limit'] = int(config.get('reverse_retries', DEFAULT_REVERSE_RETRIES))
+                item['scope'] = '反向电流容差 %g mA，超差后复测 %d 次，停止节点电流绝对值 ≤ %g mA' % (
+                    item['reverse_tolerance_ma'], item['retry_limit'], config['stop_current_ma'])
                 item['planned_s'] = (config['charge_duration_min'] + config['discharge_duration_min']) * 60 * config['cycles']
                 operation = '接入适配器' if self.battery['phase'] == 'charge' else '拔除适配器，确认放电负载'
                 self.emit('event', {'item': 'battery', 'phase': self.battery['phase'],
                                     'reason': '请为本批全部设备' + operation + '，整批确认一次', 'token': 0})
             elif key == 'lte':
-                item['scope'] = lte_scope(self.plan['items']['lte'])
+                item['scope'] = lte_scope(config) + '，正常每 %d 秒，异常每 %d 秒复测，最多 %d 次' % (
+                    config.get('sample_interval_s', DEFAULT_LTE_INTERVAL_S), self.plan['sample_interval_s'], self.retry_limit)
             if item.get('result') is None:
                 self.emit('event', {'item': key, 'state': 'WAIT_OPERATOR' if key == 'battery' else 'RUNNING',
                                     'reason': '项目已启动，等待首次电源确认' if key == 'battery' else '项目已启动',
@@ -555,9 +589,11 @@ class Supervisor:
                 continue
             ledger = self.status['write_ledger'][name]
             if task['pending']:
-                process = self.processes[name]
-                if process.poll() is not None:
-                    code = self.stop_process(name)
+                # 只重新读取已退出的 fio 的同一份结果，绝不重发写入或重复结算。
+                if 'read_due' in task and now < task['read_due']:
+                    continue
+                if 'read_due' in task or self.processes[name].poll() is not None:
+                    code = 0 if 'read_due' in task else self.stop_process(name)
                     task['last_fio'] = runners.fio_evidence(task['result_path'], size)
                     if code:
                         detail = runners.process_diagnostics(self.directory, name)
@@ -567,10 +603,25 @@ class Supervisor:
                         return
                     try:
                         result = runners.fio_result(task['result_path'], size)
+                    except (FileNotFoundError, BlockingIOError, InterruptedError, json.JSONDecodeError) as exc:
+                        count = task['read_errors'] = task.get('read_errors', 0) + 1
+                        reason = '%s 第 %d 轮 fio 结果读取异常：%s' % (name, task['completed'] + 1, exc)
+                        if count > self.retry_limit:
+                            self.finish_item(key, 'INCOMPLETE', reason)
+                            return
+                        task['read_due'] = now + 1
+                        self.emit('event', {'item': key, 'stage': 'sample_retry', 'attempt': count,
+                                            'reason': reason, 'evidence': task['last_fio']})
+                        continue
                     except Exception as exc:
                         self.finish_item(key, 'FAIL', '%s 第 %s 轮 fio 校验结果异常: %s' % (
                             task['target']['directory'], task['completed'] + 1, exc))
                         return
+                    if 'read_due' in task:
+                        task.pop('read_due')
+                        task.pop('read_errors')
+                        self.emit('event', {'item': key, 'stage': 'sample_recovered',
+                                            'reason': '%s 第 %d 轮 fio 结果读取恢复' % (name, task['completed'] + 1)})
                     ledger['settled_bytes'] += result['written_bytes']
                     ledger['unresolved_bytes'] -= size
                     global_path = ROOT / 'write-ledger' / (ledger['identity'] + '.json')
@@ -626,6 +677,10 @@ class Supervisor:
         elapsed = time.monotonic() - item['started_monotonic']
         item['effective_s'] = min(elapsed, item['planned_s'])
         if elapsed >= item['planned_s']:
+            if (any(t['item'] == key and 'read_due' in t for t in self.storage.values())
+                    and not any(t['item'] == key and t['pending'] and name in self.processes
+                                for name, t in self.storage.items())):
+                return
             unfinished = any(t['pending'] or t['completed'] < config['rounds']
                              for t in self.storage.values() if t['item'] == key)
             self.finish_item(key, 'INCOMPLETE' if unfinished else 'PASS',
@@ -694,11 +749,86 @@ class Supervisor:
             if self.guard_stop.wait(0.1):
                 return
 
+    def retry_sample(self, key, reason, outcome='INCOMPLETE'):
+        """首次异常只记证据。后续由各项目自己的采样周期复核，不在这里等待。"""
+        item = self.status['items'][key]
+        if item['result'] is not None:
+            return
+        limit = item.get('retry_limit', self.retry_limit)
+        count = item['consecutive_errors'] = item.get('consecutive_errors', 0) + 1
+        # 采集缺失与实测越限交替发生时，不能认定连续实测不达标。
+        if outcome == 'INCOMPLETE':
+            item['retry_missing_evidence'] = True
+        if count > limit:
+            if item.get('retry_missing_evidence'):
+                outcome = 'INCOMPLETE'
+            self.finish_item(key, outcome, '连续 %d 次异常，复测未恢复：%s' % (count, reason))
+            return
+        self.emit('event', {'item': key, 'stage': 'sample_retry', 'attempt': count,
+                            'reason': '%s，准备复测 %d/%d' % (reason, count, limit),
+                            key: item.get('last_sample')})
+
+    def sample_recovered(self, key):
+        item = self.status['items'][key]
+        count = item.pop('consecutive_errors', 0)
+        item.pop('retry_missing_evidence', None)
+        if count:
+            self.emit('event', {'item': key, 'stage': 'sample_recovered',
+                                'reason': '连续 %d 次采样异常后恢复，继续老化' % count,
+                                key: item.get('last_sample')})
+
+    def lte_loop(self):
+        """串口 I/O 和复测等待均在独立线程中执行，首测失败也不阻止负载启动。"""
+        item = self.status['items']['lte']
+        cfg = self.plan['items']['lte']
+        deadline = item['started_monotonic'] + item['planned_s']
+        interval = cfg.get('sample_interval_s', DEFAULT_LTE_INTERVAL_S)
+        try:
+            while not self.guard_stop.is_set() and not self.stop_requested.is_set() and not self.safety_reason:
+                started = time.monotonic()
+                try:
+                    sample = lte.sample(cfg)
+                except Exception as exc:
+                    sample = {'ok': False, 'error': '4G 采样失败：' + str(exc)}
+                sample['sample_utc'] = utc_now()
+                with self.item_locks['lte']:
+                    if (item['result'] is not None or self.stop_requested.is_set()
+                            or self.guard_stop.is_set() or self.safety_reason):
+                        return
+                    item['last_sample'] = sample
+                    item['effective_s'] = min(item['planned_s'], time.monotonic() - item['started_monotonic'])
+                    self.emit('metric', {'lte': sample, 'sample_utc': sample['sample_utc'],
+                                         'sample_monotonic': time.monotonic()})
+                    if sample['ok']:
+                        self.sample_recovered('lte')
+                        if started >= deadline:
+                            self.finish_item('lte', 'PASS', '已完成计划时长，4G 末次检测通过')
+                        due = min(started + interval, deadline)
+                    else:
+                        reason = monitor_reason('lte', sample)
+                        # 端口、解析等采集失败不能作为信号不达标的证据。
+                        measured = (any(value is False for value in sample.get('checks', {}).values())
+                                    or 'NO SERVICE' in reason or '未注册到网络' in reason)
+                        self.retry_sample('lte', reason, 'FAIL' if measured else 'INCOMPLETE')
+                        due = started + self.plan['sample_interval_s']
+                    self.save()
+                    if item['result'] is not None:
+                        return
+                self.guard_stop.wait(max(0, due - time.monotonic()))
+        except Exception as exc:
+            self.finish_item('lte', 'INCOMPLETE', '4G 调度异常：' + str(exc))
+
     @state_locked
     def battery_tick(self, sample, now):
         item = self.status['items']['battery']
         b, cfg, protection = self.battery, self.plan['items']['battery'], self.plan.get('protection', {})
         item['last_sample'] = sample
+        phase_label = '充电' if b['phase'] == 'charge' else '放电'
+        violations = battery_violations(sample, b['phase'], protection)
+        if violations:
+            item['failure_sample'] = sample
+            self.safety_reason = '电池%s保护: %s；请接回适配器' % (phase_label, '；'.join(violations))
+            return
         if not sample['valid']:
             b['failures'] += 1
             self.previous_battery = None
@@ -708,30 +838,15 @@ class Supervisor:
                 self.safety_reason = '电池连续读取失败 %s 次（上限 %s 次）: %s' % (
                     b['failures'], cfg['max_read_failures'],
                     '；'.join('%s: %s' % pair for pair in sample.get('errors', {}).items()) or '必读寄存器数据缺失')
+            else:
+                self.emit('event', {'item': 'battery', 'stage': 'sample_retry', 'battery': sample,
+                                    'reason': '电池必读数据缺失 %d/%d 次' % (b['failures'], cfg['max_read_failures'])})
             return
+        if b['failures']:
+            self.emit('event', {'item': 'battery', 'stage': 'sample_recovered', 'reason': '电池寄存器读取恢复'})
         b['failures'] = 0
-        current, voltage, temperature = sample['current_ma'], sample['voltage_mv'], sample['temperature_c']
-        limits = protection.get('battery_%s_temperature_range_c' % b['phase'])
-        minimum = protection.get('battery_min_voltage_mv')
-        maximum = protection.get('battery_max_voltage_mv')
-        max_current = protection.get('battery_max_abs_current_ma')
+        current, voltage = sample['current_ma'], sample['voltage_mv']
         min_soc = protection.get('discharge_min_soc_pct')
-        violations = []
-        if limits is not None and not limits[0] <= temperature <= limits[1]:
-            violations.append('温度 %.1f ℃，允许 %.1f～%.1f ℃' % (temperature, *limits))
-        if minimum is not None and voltage < minimum:
-            violations.append('电压 %s mV，低于下限 %s mV' % (voltage, minimum))
-        if maximum is not None and voltage > maximum:
-            violations.append('电压 %s mV，高于上限 %s mV' % (voltage, maximum))
-        if max_current is not None and abs(current) > max_current:
-            violations.append('电流 %s mA，绝对值超过上限 %s mA' % (current, max_current))
-        if min_soc is not None and b['phase'] == 'discharge' and sample['soc_pct'] <= min_soc:
-            violations.append('SOC %s%%，达到放电停止线 %s%%' % (sample['soc_pct'], min_soc))
-        phase_label = '充电' if b['phase'] == 'charge' else '放电'
-        if violations:
-            item['failure_sample'] = sample
-            self.safety_reason = '电池%s保护: %s；请接回适配器' % (phase_label, '；'.join(violations))
-            return
         if item['result'] is not None:
             return
         if b['state'] == 'WAIT_OPERATOR':
@@ -739,11 +854,14 @@ class Supervisor:
             return
         sign = 1 if b['phase'] == 'charge' else -1
         directed = current * sign
-        if directed < -cfg['stop_current_ma']:
-            self.finish_item('battery', 'INCOMPLETE', '电池%s电流方向异常: 实测 %s mA，允许反向幅度 ≤ %s mA；'
-                             '正值表示充电，负值表示放电，请核验电源/负载条件' %
-                             (phase_label, current, cfg['stop_current_ma']))
+        if directed < -item['reverse_tolerance_ma']:
+            # 不跨越方向异常区间积分，也不能把该样本计入连续停止节点。
+            self.previous_battery = self.battery_timing_anchor = None
+            b['stop_count'] = 0
+            self.retry_sample('battery', '电池%s电流方向异常，实测 %s mA，反向容差 %g mA' %
+                              (phase_label, current, item['reverse_tolerance_ma']))
             return
+        self.sample_recovered('battery')
         duration = cfg[b['phase'] + '_duration_min'] * 60
         # 仅配置单一方向时将所有循环合并，持续充/放电，不要求中途重复切电确认。
         if len(self.battery_phases) == 1:
@@ -825,6 +943,11 @@ class Supervisor:
         for key, item in self.status['items'].items():
             if self.stop_requested.is_set():
                 return
+            if key == 'lte':
+                with self.item_locks[key]:
+                    if item['result'] is None:
+                        item['effective_s'] = min(item['planned_s'], time.monotonic() - item['started_monotonic'])
+                continue
             if item['result'] is not None:
                 continue
             cfg = self.plan['items'][key]
@@ -838,14 +961,21 @@ class Supervisor:
                 if process is None:
                     continue
                 code = process.poll()
+                if code is not None and elapsed < item['planned_s']:
+                    detail = runners.process_diagnostics(self.directory, key)
+                    self.finish_item(key, 'FAIL' if code else 'INCOMPLETE', '%s 压测进程提前退出: 退出码 %s，'
+                                     '已运行 %.1f/%s 秒%s' % (key.upper(), code, elapsed, item['planned_s'],
+                                                                          '；' + detail if detail else ''))
+                    continue
                 swapping = False
                 if key == 'ddr':
                     latest_swap = self.swap_snapshot(data['memory'], data.get('vmstat', ''))
                     item['swap_latest'] = latest_swap
                     try:
                         group = process.memory_snapshot(self.info['ddr_bytes'])
-                    except (OSError, ValueError) as exc:
-                        self.finish_item(key, 'INCOMPLETE', 'DDR 进程内存采样失败: ' + str(exc))
+                    except (OSError, ValueError, IndexError) as exc:
+                        item['last_sample'] = {'error': str(exc)}
+                        self.retry_sample(key, 'DDR 进程内存采样失败: ' + str(exc))
                         continue
                     # wrapper 和 stress-ng 主进程不执行 VM 校验，其闲置页可正常被换出。
                     # VM worker 是组内孙进程；名称同时覆盖退出时重挂到 wrapper 的 worker。
@@ -864,10 +994,11 @@ class Supervisor:
                             and group['vm_rss_bytes'] >= expected and not swapping):
                         item['memory_verified_samples'] = item.get('memory_verified_samples', 0) + 1
                         item['memory_last_verified'] = group
+                        self.sample_recovered(key)
                     if not swapping and code is None and elapsed >= startup_grace:
                         if (not group['vm_regions'] or group['vm_locked_bytes'] < expected
                                 or group['vm_rss_bytes'] < expected):
-                            self.finish_item(key, 'INCOMPLETE',
+                            self.retry_sample(key,
                                 'DDR 测试内存锁定未确认：已锁定 %.1f MiB，要求 %.1f MiB；'
                                 '请检查锁页权限或可锁定内存限额' % (group['vm_locked_bytes'] / 2**20, expected / 2**20))
                             continue
@@ -878,43 +1009,25 @@ class Supervisor:
                 elif elapsed >= item['planned_s']:
                     # 正常到时先等 stress-ng 汇总；非零退出和清理失败仍不能通过。
                     if code is not None or key in self.timed_out or elapsed >= item['planned_s'] + 5:
-                        if key == 'ddr' and not item.get('memory_verified_samples'):
+                        if (key == 'cpu' and item.get('consecutive_errors')
+                                and (data.get('cpu', {}).get('busy_pct') or 0) >= cfg['target_busy_pct']):
+                            self.sample_recovered(key)
+                        if item.get('consecutive_errors'):
+                            self.finish_item(key, 'INCOMPLETE', '压测已到时，未取得异常恢复证据')
+                        elif key == 'ddr' and not item.get('memory_verified_samples'):
                             self.finish_item(key, 'INCOMPLETE', 'DDR 未取得测试内存驻留与锁定证据，无法判为通过')
                         else:
                             self.finish_item(key, 'PASS', '计划时长已到，已核验压测退出和进程清理')
                     continue
-                elif code is not None:
-                    detail = runners.process_diagnostics(self.directory, key)
-                    self.finish_item(key, 'FAIL' if code else 'INCOMPLETE', '%s 压测进程提前退出: 退出码 %s，'
-                                     '已运行 %.1f/%s 秒%s' % (key.upper(), code, elapsed, item['planned_s'],
-                                                                          '；' + detail if detail else ''))
-                elif key == 'cpu' and elapsed > cfg['grace_s'] and data['cpu']['busy_pct'] is not None and data['cpu']['busy_pct'] < cfg['target_busy_pct']:
-                    self.finish_item(key, 'FAIL', 'CPU 有效计算忙碌率 %.1f%%，要求 ≥ %.1f%%；已过启动宽限 %s 秒' % (
-                        data['cpu']['busy_pct'], cfg['target_busy_pct'], cfg['grace_s']))
-            elif key == 'battery':
-                pass  # 电池采样与保护在上方执行，包括项目完成后的剩余综合负载阶段。
-            elif key == 'lte':
-                try:
-                    try:
-                        data[key] = lte.sample(cfg)
-                    finally:
-                        # AT 读取可能耗时数秒，按实际返回时间记录监测时长。
-                        elapsed = time.monotonic() - item['started_monotonic']
-                        item['effective_s'] = min(elapsed, item['planned_s'])
-                    item['last_sample'] = data[key]
-                    if not data[key]['ok']:
-                        reason = monitor_reason(key, data[key])
-                        self.finish_item(key, 'FAIL', reason)
-                except Exception as exc:
-                    data[key] = {'ok': False, 'error': str(exc)}
-                    item['last_sample'] = data[key]
-                    self.finish_item(key, 'INCOMPLETE', '采样失败: ' + str(exc))
-            if self.safety_reason:
-                self.emit('metric', data)
-                self.status['latest'] = data
-                return
-            if key not in ('battery',) + STORAGE_KEYS and item['result'] is None and elapsed >= item['planned_s']:
-                self.finish_item(key, 'PASS', '有效时长达标，校验/监测无错误')
+                elif key == 'cpu' and elapsed > cfg['grace_s']:
+                    busy = data.get('cpu', {}).get('busy_pct')
+                    if busy is None:
+                        self.retry_sample(key, 'CPU 忙碌率未采到')
+                    elif busy < cfg['target_busy_pct']:
+                        self.retry_sample(key, 'CPU 有效计算忙碌率 %.1f%%，要求 ≥ %.1f%%，已过启动宽限 %s 秒' % (
+                            busy, cfg['target_busy_pct'], cfg['grace_s']), 'FAIL')
+                    else:
+                        self.sample_recovered(key)
         self.last_sample = time.monotonic()
         self.status['latest'] = data
         self.status['wall_s'] = self.last_sample - self.started
@@ -942,6 +1055,9 @@ class Supervisor:
             self.save()
             self.control_thread = threading.Thread(target=self.control_loop, daemon=True)
             self.control_thread.start()
+            if 'lte' in self.status['items'] and self.status['items']['lte']['result'] is None:
+                self.lte_thread = threading.Thread(target=self.lte_loop, daemon=True)
+                self.lte_thread.start()
             if storage_configs(self.plan):
                 self.storage_thread = threading.Thread(target=self.storage_loop, daemon=True)
                 self.storage_thread.start()
@@ -974,6 +1090,8 @@ class Supervisor:
                 self.control_thread.join()
             if hasattr(self, 'storage_thread'):
                 self.storage_thread.join()
+            if hasattr(self, 'lte_thread'):
+                self.lte_thread.join()
             if hasattr(self, 'guard_thread'):
                 self.guard_thread.join(timeout=3)
             cleanup_errors = []

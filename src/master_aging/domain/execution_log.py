@@ -32,7 +32,9 @@ def format_record(record):
     data = record['data']
     prefix = '%s #%s' % (record.get('utc', ''), record['seq'])
     lines = []
-    if record['kind'] == 'metric':
+    if record['kind'] == 'metric' and 'lte' in data and 'cpu' not in data:
+        lines.append(prefix + ' 独立采样')
+    elif record['kind'] == 'metric':
         memory = data.get('memory', {})
         lines.append('%s 采样 CPU=%s%% 可用内存=%.1f MiB swap=%.1f MiB' % (
             prefix, data.get('cpu', {}).get('busy_pct'), memory.get('MemAvailable', 0) / 2**20,

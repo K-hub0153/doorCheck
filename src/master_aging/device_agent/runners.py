@@ -150,7 +150,7 @@ class Process:
                     fields = path.read_text().rsplit(')', 1)[1].split()
                     if int(fields[2]) == self.process.pid and fields[0] not in ('Z', 'X'):
                         return True
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     continue
             return False
         return True
