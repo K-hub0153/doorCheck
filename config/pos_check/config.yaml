@@ -12,6 +12,9 @@ printer:
   background_image: config/标签打印底图.png
   label_templates:
     pos: config/label_pos.yaml
+  # 打印机硬件设置（在“打印配置”中选择并保存）
+  printer_name: ''        # 打印机名称
+  protocol: auto          # auto / zpl / tspl
 # 主控同款接口，独立于 MES。失败的批次自动留存补传。
 data_url: http://ishop-oqa.weidian.com/checkData/addBatch
 mes:

@@ -7,7 +7,10 @@ from ..utils.label_printer import print_label
 def verify_connection(report, connection, disconnected):
     try:
         sn = Device(report.serial).sn()
-        if connection and devices().get(report.serial) != connection:
+        current = devices().get(report.serial)
+        # Windows 打印标签等总线抖动会重新枚举设备、改变 transport_id；
+        # 只要设备仍在线（device 状态）且 SN 一致，即视为同一台 POS。
+        if connection and (not current or current.state != 'device'):
             raise DeviceChanged('POS 连接已变化，请重新测试')
     except (OSError, RuntimeError) as exc:
         raise DeviceChanged('无法确认原 POS 连接，请刷新设备并重新测试') from exc

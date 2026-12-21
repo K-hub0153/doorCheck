@@ -12,9 +12,13 @@ from .printer_config import load_printer, protocol_for
 
 def render_label(sn, printer_config, settings):
     template = load_product_template(printer_config, 'pos')
-    dpi = settings['dpi']
-    width, height = settings['paper_width'], settings['paper_height']
-    scale = settings.get('print_scale', 1)
+    # 支持临时覆盖模板参数（用于打印配置界面的预览和测试打印）
+    override = printer_config.get('_override_template', {})
+    # 打印参数从 label_pos.yaml 读取，settings 只包含 printer_name 和 protocol
+    dpi = override.get('design_dpi', template.get('design_dpi', 203))
+    width = override.get('paper_width', template.get('paper_width', 50))
+    height = override.get('paper_height', template.get('paper_height', 30))
+    scale = override.get('print_scale', template.get('print_scale', 1))
     design_width = template.get('paper_width', width)
     design_height = template.get('paper_height', height)
     if not (100 <= dpi <= 2400 and 0.1 <= scale <= 3 and
@@ -36,7 +40,10 @@ def render_label(sn, printer_config, settings):
             symbol = source.convert('L').resize((w, h), Image.Resampling.LANCZOS)
             image.paste(symbol.point(lambda v: 255 if v >= template.get('threshold', 160) else 0,
                                      mode='1'), (x, y))
-    image = apply_print_transform(image, dpi, settings)
+    # 合并 template 和 override，用于 apply_print_transform
+    transform_config = dict(template)
+    transform_config.update(override)
+    image = apply_print_transform(image, dpi, transform_config)
     # PIL may store white canvas pixels as either 1 or 255 after scaling.
     return image.point(lambda v: 255 if v else 0)
 
@@ -45,7 +52,12 @@ def label_commands(sn, printer_config, settings):
     protocol = protocol_for(settings)
     image = render_label(sn, printer_config, settings)
     if protocol == 'tspl':
-        return tspl_bitmap(image, settings['paper_width'], settings['paper_height'])
+        # 从模板读取纸张尺寸（支持 override）
+        template = load_product_template(printer_config, 'pos')
+        override = printer_config.get('_override_template', {})
+        width = override.get('paper_width', template.get('paper_width', 50))
+        height = override.get('paper_height', template.get('paper_height', 30))
+        return tspl_bitmap(image, width, height)
     # A ZPL set bit prints black. PIL stores black as zero in mode 1.
     pixels = image.point(lambda v: 255 - v).tobytes()
     stride = (image.width + 7) // 8

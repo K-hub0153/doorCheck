@@ -1,11 +1,17 @@
 """POS station label setup and sample printing."""
 
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+import yaml
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel,
                              QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout)
 
 from src.utils.label_template import load_product_template
+from src.utils.paths import get_app_dir
 from .controls import Dropdown
 from ..utils.printer_config import detect_dpi, load_printer, printer_names, protocol_for, save_printer
 from ..utils.label_printer import render_label, print_label
@@ -29,12 +35,16 @@ class PosPrinterDialog(QDialog):
         self.printer_config = printer_config
         self.setWindowTitle('POS 打印配置')
         self.setMinimumWidth(550)
+
+        # 加载模板配置（label_pos.yaml）
         layout = load_product_template(printer_config, 'pos')
+
+        # 加载打印机名称和协议（config.yaml 的 printer 节）
         try:
-            saved = load_printer()
+            printer_settings = load_printer()
         except ValueError as exc:
             QMessageBox.warning(self, 'POS 打印配置', str(exc))
-            saved = {}
+            printer_settings = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
@@ -59,7 +69,7 @@ class PosPrinterDialog(QDialog):
         self.tspl_radio = QRadioButton('TSPL')
         for mode, radio in [('auto', self.auto_radio), ('zpl', self.zpl_radio), ('tspl', self.tspl_radio)]:
             row.addWidget(radio)
-            radio.setChecked(mode == saved.get('protocol', 'auto'))
+            radio.setChecked(mode == printer_settings.get('protocol', 'auto'))
         row.addStretch()
         self.protocol_label = QLabel()
         row.addWidget(self.protocol_label)
@@ -70,11 +80,11 @@ class PosPrinterDialog(QDialog):
         form.setVerticalSpacing(8)
         self.dpi_combo = Dropdown()
         self.dpi_combo.addItems(['203', '300', '600'])
-        self.scale_spin = spin(saved.get('print_scale', 1), 0.1, 3, 0.05, ' ×')
-        self.width_spin = spin(saved.get('paper_width', layout.get('paper_width', 50)), 10, 200)
-        self.height_spin = spin(saved.get('paper_height', layout.get('paper_height', 30)), 10, 200)
-        self.offset_x_spin = spin(saved.get('offset_x_mm', 0), -50, 50, 0.1)
-        self.offset_y_spin = spin(saved.get('offset_y_mm', 0), -50, 50, 0.1)
+        self.scale_spin = spin(layout.get('print_scale', 1), 0.1, 3, 0.05, ' ×')
+        self.width_spin = spin(layout.get('paper_width', 50), 10, 200)
+        self.height_spin = spin(layout.get('paper_height', 30), 10, 200)
+        self.offset_x_spin = spin(layout.get('offset_x_mm', 0), -50, 50, 0.1)
+        self.offset_y_spin = spin(layout.get('offset_y_mm', 0), -50, 50, 0.1)
         controls = [('分辨率 (DPI)', self.dpi_combo), ('整体缩放', self.scale_spin),
                     ('标签宽度', self.width_spin), ('标签高度', self.height_spin),
                     ('水平偏移 (+右)', self.offset_x_spin), ('垂直偏移 (+下)', self.offset_y_spin)]
@@ -119,10 +129,10 @@ class PosPrinterDialog(QDialog):
         self.auto_radio.toggled.connect(self.update_protocol)
         self.printer_combo.activated[str].connect(self.select_printer)
         self.printer_combo.lineEdit().textEdited.connect(self.detect_typed_dpi)
-        self.printer_combo.setEditText(saved.get('printer_name', ''))
+        self.printer_combo.setEditText(printer_settings.get('printer_name', ''))
         self.scan_printers()
-        if saved:
-            self.set_dpi(saved['dpi'])
+        # 从模板读取 DPI
+        self.set_dpi(layout.get('design_dpi', 203))
         self.update_preview()
 
     def scan_printers(self):
@@ -163,17 +173,26 @@ class PosPrinterDialog(QDialog):
             self.select_printer(name)
 
     def values(self):
+        """返回硬件相关设置（打印机名和协议）"""
         return dict(printer_name=self.printer_combo.currentText().strip(),
                     protocol='zpl' if self.zpl_radio.isChecked() else
-                             'tspl' if self.tspl_radio.isChecked() else 'auto',
-                    dpi=int(self.dpi_combo.currentText()),
+                             'tspl' if self.tspl_radio.isChecked() else 'auto')
+
+    def template_values(self):
+        """返回模板参数（用于预览和测试打印）"""
+        return dict(design_dpi=int(self.dpi_combo.currentText()),
                     paper_width=self.width_spin.value(), paper_height=self.height_spin.value(),
                     print_scale=self.scale_spin.value(), offset_x_mm=self.offset_x_spin.value(),
                     offset_y_mm=self.offset_y_spin.value())
 
     def update_preview(self):
         try:
-            image = render_label(SAMPLE_SN, self.printer_config, self.values()).convert('RGB')
+            # 预览时临时应用当前界面的模板参数
+            template_params = self.template_values()
+            # 构造一个临时 printer_config，包含当前界面的模板参数
+            temp_config = dict(self.printer_config)
+            temp_config['_override_template'] = template_params
+            image = render_label(SAMPLE_SN, temp_config, self.values()).convert('RGB')
             raw = image.tobytes()
             bitmap = QImage(raw, image.width, image.height, image.width * 3, QImage.Format_RGB888)
             self.preview.setPixmap(QPixmap.fromImage(bitmap).scaled(
@@ -183,7 +202,11 @@ class PosPrinterDialog(QDialog):
 
     def test_print(self):
         try:
-            print_label(SAMPLE_SN, self.printer_config, self.values())
+            # 测试打印也应用当前界面的模板参数
+            template_params = self.template_values()
+            temp_config = dict(self.printer_config)
+            temp_config['_override_template'] = template_params
+            print_label(SAMPLE_SN, temp_config, self.values())
         except Exception as exc:
             QMessageBox.warning(self, '测试打印失败', str(exc))
             return
@@ -191,10 +214,43 @@ class PosPrinterDialog(QDialog):
 
     def save_config(self):
         try:
-            settings = self.values()
-            protocol_for(settings)
-            render_label(SAMPLE_SN, self.printer_config, settings)
-            save_printer(settings)
+            # 验证硬件配置
+            hardware = self.values()
+            protocol_for(hardware)
+
+            # 验证模板参数
+            template_params = self.template_values()
+            temp_config = dict(self.printer_config)
+            temp_config['_override_template'] = template_params
+            render_label(SAMPLE_SN, temp_config, hardware)
+
+            # 1. 保存打印机名称和协议到 config.yaml
+            save_printer(hardware)
+
+            # 2. 保存模板参数到 label_pos.yaml
+            template_path = self.printer_config['label_templates']['pos']
+            full_path = Path(get_app_dir()) / template_path
+            try:
+                template = yaml.safe_load(full_path.read_text(encoding='utf-8'))
+            except Exception as exc:
+                raise ValueError(f'无法读取标签模板: {exc}')
+
+            # 更新模板参数
+            template['design_dpi'] = template_params['design_dpi']
+            template['paper_width'] = template_params['paper_width']
+            template['paper_height'] = template_params['paper_height']
+            template['print_scale'] = template_params['print_scale']
+            template['offset_x_mm'] = template_params['offset_x_mm']
+            template['offset_y_mm'] = template_params['offset_y_mm']
+
+            # 原子写入
+            with NamedTemporaryFile(dir=full_path.parent, mode='w', encoding='utf-8', delete=False) as tmp:
+                yaml.safe_dump(template, tmp, allow_unicode=True, sort_keys=False)
+            try:
+                os.replace(tmp.name, full_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
         except Exception as exc:
             QMessageBox.warning(self, '保存打印配置失败', str(exc))
             return

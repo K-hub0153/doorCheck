@@ -11,32 +11,57 @@ import yaml
 from src.utils.paths import get_app_dir
 
 
-def settings_path():
-    return Path(get_app_dir()) / 'config' / 'pos_check' / 'printer.yaml'
+def config_path():
+    return Path(get_app_dir()) / 'config' / 'pos_check' / 'config.yaml'
 
 
 def load_printer():
-    path = settings_path()
+    """从 config.yaml 的 printer 节加载打印机设置（仅硬件相关：名称、协议）。
+
+    打印模板参数（dpi、paper_width、paper_height、print_scale、offset_*）从
+    label_pos.yaml 读取，由前端打印配置界面修改。
+    """
+    path = config_path()
     if not path.exists():
         return {}
+
     try:
-        settings = yaml.safe_load(path.read_text(encoding='utf-8'))
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
     except (yaml.YAMLError, UnicodeError) as exc:
-        raise ValueError('POS 打印配置格式错误，请重新配置') from exc
-    if (not isinstance(settings, dict) or not isinstance(settings.get('printer_name'), str)
-            or settings.get('protocol', 'auto') not in ('auto', 'zpl', 'tspl')
-            or any(type(settings.get(k)) is not int for k in ('dpi', 'paper_width', 'paper_height'))
-            or any(type(settings.get(k, 0)) not in (int, float)
-                   for k in ('print_scale', 'offset_x_mm', 'offset_y_mm'))):
-        raise ValueError('POS 打印配置格式错误，请重新配置')
-    return settings
+        raise ValueError('POS 配置文件格式错误，请重新配置') from exc
+
+    settings = cfg.get('printer', {})
+
+    # 只保留硬件相关字段；打印模板参数从 label_pos.yaml 读取
+    return {
+        'printer_name': settings.get('printer_name', ''),
+        'protocol': settings.get('protocol', 'auto'),
+    }
 
 
 def save_printer(settings):
-    path = settings_path()
+    """将打印机名称和协议保存回 config.yaml 的 printer 节。"""
+    path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+    except (yaml.YAMLError, UnicodeError):
+        cfg = {}
+
+    # 确保 printer 节存在
+    if 'printer' not in cfg:
+        cfg['printer'] = {}
+
+    # 只保存硬件相关字段
+    if 'printer_name' in settings:
+        cfg['printer']['printer_name'] = settings['printer_name']
+    if 'protocol' in settings:
+        cfg['printer']['protocol'] = settings['protocol']
+
+    # 原子写入
     with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as tmp:
-        yaml.safe_dump(settings, tmp, allow_unicode=True, sort_keys=False)
+        yaml.safe_dump(cfg, tmp, allow_unicode=True, sort_keys=False)
     try:
         os.replace(tmp.name, path)
     finally:

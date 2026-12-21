@@ -184,19 +184,29 @@ class PosWindow(QMainWindow):
             self.monitor.stop()
         self.reset()
 
-    def check_device(self):
+    def check_device(self, retries=0):
         serial = self.device.currentData()
         if not serial or self.probe:
             return
         session = self.disconnected
-        expected = self.connections.get(serial)
         probe = self.probe = Job(devices)
 
         def finished():
             self.probe = None
             probe.deleteLater()
-            if not session.is_set() and (probe.error or probe.result.get(serial) != expected):
-                self.device_lost()
+            if session.is_set():
+                return
+            current = None if probe.error else probe.result.get(serial)
+            if current and current.state == 'device':
+                # USB 总线抖动（如标签打印挤占带宽）会让 Windows 重新枚举设备，
+                # transport_id 变化但设备仍然在线，静默更新即可，不要误判断开。
+                self.connections[serial] = current
+                return
+            # 偶发探测失败先重试两次，再判定断开。
+            if retries < 2:
+                QTimer.singleShot(500, lambda: self.check_device(retries + 1))
+                return
+            self.device_lost()
 
         probe.finished.connect(finished)
         probe.start()
@@ -447,8 +457,8 @@ class PosWindow(QMainWindow):
         try:
             protocol_for(load_printer())
         except Exception as exc:
-            self.prompt.setText(str(exc))
-            self.configure_printer()
+            # 只提示，不自动弹配置窗口；用户应通过“打印配置”按钮手动配置
+            self.prompt.setText(str(exc) + '。请点击“打印配置”设置打印机。')
             return
         self.prompt.setText('正在复核设备 SN 并打印标签…')
         connection, session = self.connections.get(serial), self.disconnected
