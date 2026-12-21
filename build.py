@@ -204,11 +204,17 @@ class BuildScript:
             all_exist = False
 
         for name in ("标签打印底图.png", "label_master_hisi.yaml", "label_master_wdse.yaml",
-                     "label_speaker_indoor.yaml", "label_speaker_outdoor.yaml", "label_door.yaml"):
+                     "label_speaker_indoor.yaml", "label_speaker_outdoor.yaml", "label_door.yaml",
+                     "label_pos.yaml", "pos_ccc.png"):
             resource = self.project_root / "config" / name
             if not resource.is_file():
                 self.print_error(f"产测标签资源不存在: {resource}")
                 all_exist = False
+
+        pos_config = self.project_root / "config" / "pos_check" / "config.yaml"
+        if not pos_config.is_file():
+            self.print_error(f"POS 配置文件不存在: {pos_config}")
+            all_exist = False
 
         # 主控配置和远端检测脚本随统一 config 目录发布
         for name in ("config.yaml", "blescan.sh", "slescan.sh"):
@@ -326,13 +332,21 @@ class BuildScript:
         from src.master_aging.adapters.offline_runtime import validate_resources
         validate_resources()
 
-        # 打包 assets 目录到程序内部
+        from src.pos_check.utils.runtime import verify
+        verify(self.system)
+        separator = ';' if self.system == 'Windows' else ':'
         assets_path = self.project_root / "assets"
-        if assets_path.exists():
-            if self.system == "Windows":
-                cmd.extend(["--add-data", f"{assets_path};assets"])
-            else:
-                cmd.extend(["--add-data", f"{assets_path}:assets"])
+        # 只收集当前系统的 ADB，避免将其他平台的可执行文件带入签名流程。
+        for item in assets_path.iterdir():
+            if item.name != 'pos_check':
+                target = 'assets/' + item.name if item.is_dir() else 'assets'
+                cmd.extend(['--add-data', f'{item}{separator}{target}'])
+        pos = assets_path / 'pos_check'
+        for file in ('pos.apk', 'ethernet.dex'):
+            cmd.extend(['--add-data', f'{pos / file}{separator}assets/pos_check'])
+        platform_dir = {'Windows': 'windows', 'Darwin': 'macos'}.get(self.system)
+        if platform_dir:
+            cmd.extend(['--add-data', f'{pos / platform_dir}{separator}assets/pos_check/{platform_dir}'])
 
         # 不再通过 --add-data 打包 certs/config，改为复制到 dist 目录
         # 设备端 zipapp 由同份源代码构建，冻结后仍能独立上传，不依赖开发机路径。

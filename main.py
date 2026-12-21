@@ -91,6 +91,14 @@ def main():
 
             logger.info("启动音箱设备序列号比对工具")
             window = SpeakerSnCompareWindow()
+        elif mode == 'pos_check':
+            from src.pos_check.gui.main_window import PosWindow
+            try:
+                window = PosWindow()
+            except Exception as exc:
+                from PyQt5.QtWidgets import QMessageBox
+                QMessageBox.critical(None, 'POS 初始化失败', str(exc))
+                raise
         elif mode == 'qrcode_print':
             logger.info("启动扫码打印工具")
             config = QRCodePrintConfig()

@@ -1,0 +1,46 @@
+# 微店24收银机。坐标按 203 DPI 标定，字号和行距单位为 pt。
+paper_width: 50
+paper_height: 30
+design_dpi: 203
+font_path: assets/fonts/方正兰亭圆简体.TTF
+threshold: 160
+font_size_pt: 5.75
+bold_width_pt: 0
+line_spacing_pt: 9
+text_origin_y: 80
+# 保留原 10.1 英寸 POS 标签上的产品标志。
+product_mark:
+  image: config/pos_ccc.png
+  x: 208
+  y: 86
+  width: 40
+fields:
+  - type: text
+    value: 微店24收银机
+    x: 27
+    line: 0
+  - type: text
+    value: 型号：V3.0（10.1英寸）
+    x: 27
+    line: 1
+  - type: date
+    label: '生产日期：'
+    format: '%Y/%m/%d'
+    x: 27
+    line: 2
+  - type: text
+    value: 北京口袋时尚科技有限公司
+    x: 27
+    line: 3
+  - type: text
+    key: sn
+    label: 'SN：'
+    x: 27
+    line: 4
+    offset_y_pt: 3.25
+  - type: qrcode
+    key: sn
+    x: 269
+    y: 85
+    size: 106.3
+    error_correction: M

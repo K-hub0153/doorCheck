@@ -85,6 +85,7 @@ class StartupDialog(QDialog):
             ('🚪  智能门控产测工具', 'door'),
             ('🏠  智能室内音箱产测工具', 'speaker_indoor'),
             ('🌳  智能室外音箱产测工具', 'speaker_outdoor'),
+            ('📱  POS 整机产测工具', 'pos_check'),
             ('📦  扫码打印工具', 'qrcode_print'),
             ('🔎  音箱设备序列号比对工具', 'speaker_sn_compare'),
             ('⏱️  主控设备老化工具', 'master_aging'),

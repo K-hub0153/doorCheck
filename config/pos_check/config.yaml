@@ -1,0 +1,32 @@
+wifi:
+  ssid: ''
+  password: ''   # 也可在工位界面输入，不自动保存
+ethernet_min_mbps: 5
+brightness_percent: [30, 90, 30]
+touch_timeout_seconds: 150
+screen_mode: auto  # 首次使用的切色模式，可选 auto 或 manual，界面会记住工位选择
+stress_seconds: 45  # 自动模式九色，每色 5 秒，最长 110 秒
+printer:
+  # 预印标签只打印内容。使用空白标签时开启统一底图。
+  print_background: false
+  background_image: config/标签打印底图.png
+  label_templates:
+    pos: config/label_pos.yaml
+# 主控同款接口，独立于 MES。失败的批次自动留存补传。
+data_url: http://ishop-oqa.weidian.com/checkData/addBatch
+mes:
+  environment: test   # test / factory_test / production，切换后重启
+  urls:
+    test: http://sys.cmk.world:8089/test/swiftmom
+    factory_test: http://172.19.3.7:8095/swiftmom
+    production: http://172.19.3.7:8089/swiftmom
+  test:
+    prodNo: TEST-PROD0002
+    functional: station4_NPI1
+    screen: PO5_NPI1
+    samples: [TEST-SN-0371, TEST-SN-0372, TEST-SN-0373, TEST-SN-0374, TEST-SN-0375]
+  production:
+    prodNo: ''
+    functional: ''
+    screen: ''
+  retest: false

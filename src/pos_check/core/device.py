@@ -1,0 +1,316 @@
+"""ADB transport, SuperRetail controls and the temporary device fixture."""
+import json
+import re
+import shlex
+import subprocess
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import qrcode
+
+from ..utils.runtime import adb_path, resources
+
+PACKAGE = 'com.weidian.posfixture'
+STATUS = f'/sdcard/Android/data/{PACKAGE}/files/status.json'
+DEBUG = 'com.weidian.retail/.business.debug.DebugActivity'
+
+
+def adb(*args, stdin=None, timeout=15):
+    try:
+        result = subprocess.run(
+            [str(adb_path()), *args], input=stdin, capture_output=True, timeout=timeout,
+            encoding='utf-8', errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('ADB 超时，请检查 USB 连接和调试授权') from None
+    if result.returncode:
+        # Do not include credentials or command arguments in exceptions.
+        if stdin is not None:
+            raise RuntimeError('Wi-Fi 指令执行失败')
+        raise RuntimeError((result.stderr or result.stdout or 'ADB 执行失败').strip()[:250])
+    return result.stdout.strip()
+
+
+@dataclass(frozen=True)
+class Connection:
+    state: str
+    transport: str = ''
+
+
+def devices():
+    result = {}
+    for line in adb('devices', '-l', timeout=4).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ('device', 'offline', 'unauthorized'):
+            # A rapid unplug/replug can reuse the serial but changes transport_id.
+            transport = next((p.split(':', 1)[1] for p in parts if p.startswith('transport_id:')), '')
+            result[parts[0]] = Connection(parts[1], transport)
+    return result
+
+
+def serial_from_cpuinfo(output):
+    match = re.search(r'^Serial\s*:\s*(\S+)', output, re.M)
+    sn = match[1] if match else ''
+    if not re.fullmatch('[a-zA-Z0-9_-]{3,100}', sn) or sn.lower() in ('unknown', 'null') or not sn.strip('0'):
+        raise RuntimeError('无法从 /proc/cpuinfo 获取有效 SN，禁止用 ADB 编号替代')
+    return sn
+
+
+def wifi_info(output, ssid):
+    info = re.search(r'SSID: "(.+?)", BSSID: .*?IP: /([\d.]+), .*?Supplicant state: COMPLETED.*?RSSI: (-?\d+)', output)
+    if info and info[1] == ssid and info[2] != '0.0.0.0':
+        return f'{ssid}  {info[2]}  {info[3]} dBm'
+    return ''
+
+
+@dataclass(frozen=True)
+class Network:
+    ssid: str
+    security: str
+    connected: bool = False
+
+
+def scan_results(output, status):
+    """Parse Android's list-scan-results table, keeping the strongest AP per SSID."""
+    match = re.search(r'^Wifi is connected to "(.*)"\s*$', status, re.M)
+    if not match:
+        match = re.search(r'WifiInfo: SSID: "(.*?)", BSSID:', status)
+    current = match[1] if match else ''
+    strongest = {}
+    for line in output.splitlines():
+        row = re.match(r'^\s*[\da-fA-F:]{17}\s+\d+\s+(-?\d+)\s+\S+\s+(.+?)\s+(\[.*\])\s*$', line)
+        if not row:
+            continue
+        signal, name, flags = int(row[1]), row[2].strip(), row[3]
+        if not name or name == '<unknown ssid>' or (name in strongest and strongest[name][0] >= signal):
+            continue
+        if 'PSK' in flags:
+            security = 'psk'
+        elif re.search('EAP|WEP|SAE|OWE|WAPI|DPP', flags):
+            security = 'unsupported'
+        else:
+            security = 'open'
+        strongest[name] = signal, Network(name, security, name == current)
+    if current and current not in strongest:
+        strongest[current] = 0, Network(current, 'unknown', True)
+    return [item for _, item in sorted(strongest.values(), key=lambda entry: (
+        not entry[1].connected, -entry[0], entry[1].ssid))]
+
+
+def pin_button(xml, enabled):
+    points = []
+    for node in ET.fromstring(xml).iter('node'):
+        bounds = re.findall(r'\d+', node.get('bounds', ''))
+        if len(bounds) == 4 and node.get('package') == 'com.weidian.retail':
+            x, y, right, bottom = map(int, bounds)
+            points.append((node.get('text'), (x + right) // 2, (y + bottom) // 2, bottom - y))
+    for label, left, row, height in points:
+        if label == '霸屏开关':
+            for text, x, y, _ in points:
+                if text == ('开启' if enabled else '关闭') and x > left and abs(y - row) < height:
+                    return x, y
+    return None
+
+
+class Device:
+    def __init__(self, serial):
+        self.serial = serial
+        self.installed = self.started = self.restore_pin = False
+        self.request = None
+
+    def run(self, *args, **kw):
+        return adb('-s', self.serial, *args, **kw)
+
+    def shell(self, *parts):
+        return self.run('shell', shlex.join(map(str, parts)))
+
+    def sn(self):
+        return serial_from_cpuinfo(self.shell('cat', '/proc/cpuinfo'))
+
+    def activity(self):
+        return self.run('shell', 'dumpsys activity activities | grep -E "ResumedActivity|mLockTaskModeState"')
+
+    def locked(self):
+        match = re.search(r'mLockTaskModeState=(\w+)', self.activity())
+        if not match or match[1] not in ('NONE', 'LOCKED', 'PINNED'):
+            raise RuntimeError('无法判断霸屏状态')
+        return match[1] != 'NONE'
+
+    def set_pin(self, enabled):
+        if self.locked() == enabled:
+            return
+        # Switch only the toggle on the same row in the POS debug screen.
+        output = self.shell('wm', 'size')
+        width, height = map(int, re.findall(r'(\d+)x(\d+)', output)[-1])
+        for attempt in range(6):
+            if DEBUG not in self.activity():
+                raise RuntimeError('请将 POS 停留在“微店24”调试页，以操作霸屏开关')
+            path = f'/data/local/tmp/doorcheck-{uuid.uuid4().hex}.xml'
+            xml = self.run('shell', f'uiautomator dump {path} >/dev/null && cat {path} && rm {path}',
+                           timeout=25)
+            point = pin_button(xml, enabled)
+            if point:
+                self.shell('input', 'tap', *point)
+                time.sleep(.6)
+                if self.locked() == enabled:
+                    return
+                break
+            start, end = (3, 1) if attempt < 3 else (1, 3)
+            self.shell('input', 'swipe', width // 2, height * start // 4,
+                       width // 2, height * end // 4, 500)
+        raise RuntimeError('霸屏切换失败，请在 POS 调试页检查“霸屏开关”')
+
+    def prepare(self):
+        if self.locked():
+            self.restore_pin = True
+            self.set_pin(False)
+        result = self.run('install', '-r', '-g', str(resources() / 'pos.apk'), timeout=60)
+        if 'Success' not in result:
+            raise RuntimeError('设备端安装失败 ' + result[:120])
+        self.installed = True
+        self.command('start')
+        self.started = True
+
+    def close(self):
+        try:
+            if self.installed:
+                try:
+                    if self.started:
+                        self.command('finish')
+                        time.sleep(.5)
+                finally:
+                    if 'Success' not in self.run('uninstall', PACKAGE, timeout=30):
+                        raise RuntimeError('产测 APK 卸载失败')
+        finally:
+            if self.restore_pin:
+                self.set_pin(True)
+
+    def status(self):
+        status = json.loads(self.shell('cat', STATUS))
+        if status.get('id') != self.request:
+            raise RuntimeError('设备端未返回当前指令的结果')
+        if status['error']:
+            raise RuntimeError(status['error'])
+        return status
+
+    def command(self, op, arg=''):
+        self.request = uuid.uuid4().hex
+        args = ['am', 'start', '-W', '-n', PACKAGE + '/.Fixture', '--es', 'op', op,
+                '--es', 'id', self.request, '--es', 'arg', str(arg)]
+        if op == 'wifi':
+            output = self.run('shell', 'sh', stdin=shlex.join(args))
+        else:
+            output = self.shell(*args)
+        if 'Error:' in output or 'Exception' in output:
+            raise RuntimeError(f'设备端无法执行 {op}，请检查霸屏和安装权限')
+        for _ in range(15):
+            try:
+                status = json.loads(self.shell('cat', STATUS))
+            except (RuntimeError, ValueError):
+                status = {}
+            if status.get('id') == self.request:
+                if status['error']:
+                    raise RuntimeError(status['error'])
+                return status
+            time.sleep(.2)
+        raise RuntimeError(f'设备端指令 {op} 未返回结果')
+
+    def scan_wifi(self):
+        status = self.shell('cmd', 'wifi', 'status')
+        if 'Wifi is disabled' in status:
+            self.shell('svc', 'wifi', 'enable')
+            time.sleep(1)
+        self.shell('cmd', 'wifi', 'start-scan')
+        time.sleep(2)
+        output = self.shell('cmd', 'wifi', 'list-scan-results')
+        return scan_results(output, self.shell('cmd', 'wifi', 'status'))
+
+    def ethernet_enabled(self):
+        output = self.shell('dumpsys', 'ethernet')
+        state = re.search(r'Ethernet State:\s*(enabled|disabled)\b', output)
+        if not state:
+            raise RuntimeError('无法确认以太网开关状态，请检查 POS 系统版本')
+        return state[1] == 'enabled'
+
+    def wired_address(self):
+        return 'inet ' in self.shell('ip', '-4', 'addr', 'show', 'eth0')
+
+    @contextmanager
+    def wireless_only(self, wait):
+        if not self.ethernet_enabled() or self.shell('cat', '/sys/class/net/eth0/carrier') != '1':
+            yield
+            return
+        had_address = self.wired_address()
+        token = uuid.uuid4().hex
+        base = f'/data/local/tmp/pos-net-{token}'
+        self.run('push', str(resources() / 'ethernet.dex'), base + '.dex')
+        try:
+            self.run('shell', f'touch {base}.hold || exit 1; export CLASSPATH={base}.dex; '
+                     f'nohup app_process /system/bin com.weidian.posfixture.Ethernet {token} '
+                     '</dev/null >/dev/null 2>&1 & sleep 0.3')
+            for _ in range(20):
+                wait(.25)
+                if not self.ethernet_enabled() and not self.wired_address():
+                    break
+            else:
+                raise RuntimeError('无法临时停用有线网络，请检查 POS 以太网控制权限')
+            yield
+            if self.ethernet_enabled():
+                raise RuntimeError('无线检测期间有线已提前恢复，请重试')
+        finally:
+            # Restoration must not be interrupted by the operator's stop event.
+            try:
+                self.shell('rm', '-f', base + '.hold')
+                for _ in range(30):
+                    if self.ethernet_enabled() and (not had_address or self.wired_address()):
+                        break
+                    time.sleep(.4)
+                else:
+                    raise RuntimeError('有线网络未恢复原状态，请检查网线、DHCP 和以太网开关')
+            except (OSError, RuntimeError) as exc:
+                raise RuntimeError(f'未能确认有线网络恢复，{exc}') from exc
+
+    def wifi(self, ssid, password, wait):
+        if not ssid:
+            raise RuntimeError('请先配置 Wi-Fi')
+        with self.wireless_only(wait):
+            return self.connect_wifi(ssid, password, wait)
+
+    def connect_wifi(self, ssid, password, wait):
+        self.shell('svc', 'wifi', 'enable')
+        for attempt in range(25):
+            output = self.shell('cmd', 'wifi', 'status')
+            info = wifi_info(output, ssid)
+            if info:
+                mac = self.shell('cat', '/sys/class/net/wlan0/address')
+                if not re.fullmatch(r'(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}', mac) or mac.lower() in (
+                        '00:00:00:00:00:00', '02:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'):
+                    raise RuntimeError('Wi-Fi MAC 无效')
+                return info, mac
+            if attempt == 2:
+                # Android may need several seconds to rejoin a saved network after Ethernet stops.
+                # Never replace a saved, secured profile with an open one when the password is blank.
+                if not password:
+                    profiles = self.shell('cmd', 'wifi', 'list-networks')
+                    if re.search(r'^\s*\d+\s+' + re.escape(ssid) + r'\s+\S+\s*$', profiles, re.M):
+                        wait(1)
+                        continue
+                self.command('wifi', json.dumps(dict(ssid=ssid, password=password), ensure_ascii=False))
+            wait(1)
+        raise RuntimeError('指定 Wi-Fi 未连接或未取得 IP，请检查 SSID、密码和 DHCP')
+
+    def ethernet(self, minimum):
+        if self.shell('cat', '/sys/class/net/eth0/carrier') != '1':
+            raise RuntimeError('网口无载波，请插入网线')
+        speed = int(self.shell('cat', '/sys/class/net/eth0/speed'))
+        if speed < minimum:
+            raise RuntimeError(f'网口协商速率 {speed} Mbps，要求 ≥ {minimum} Mbps')
+        return f'网口协商速率 {speed} Mbps'
+
+    def qr(self, sn):
+        qr = qrcode.QRCode(border=4)
+        qr.add_data(sn)
+        matrix = ''.join('1' if bit else '0' for row in qr.get_matrix() for bit in row)
+        self.command('qr', json.dumps(dict(sn=sn, matrix=matrix)))

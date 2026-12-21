@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.weidian.posfixture" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+    <application android:allowBackup="false" android:label="POS 产测"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar.Fullscreen">
+        <activity android:name=".Fixture" android:launchMode="singleTask"
+            android:excludeFromRecents="true" android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:configChanges="orientation|screenSize|keyboardHidden"/>
+    </application>
+</manifest>
