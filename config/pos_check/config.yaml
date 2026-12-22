@@ -26,6 +26,7 @@ mes:
     password: Test_01
     prod_no: TEST-PROD0002
     station_no: station4_NPI1
+    pcb_seq: TEST-SN-0371  # 仅测试环境使用，正式环境始终使用设备 SN
     retest: true
   production:
     base_url: http://172.19.3.7:8089

@@ -5,6 +5,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from ..core.device import Device
 from ..core.flow import DeviceChanged, Flow, Report, Stopped
+from ..utils.mes import MesError
 from src.utils.logger import logger
 
 
@@ -21,6 +22,9 @@ class Job(QThread):
         try:
             logger.debug('POS 后台任务开始 type=%s', type(self).__name__)
             self.result = self.work()
+        except MesError as exc:
+            logger.error('POS 凯木金 MES 上报失败 · %s', exc)
+            self.error = '请查看工位日志'
         except Exception as exc:
             self.device_changed = isinstance(exc, DeviceChanged)
             self.error = str(exc) or '执行失败'

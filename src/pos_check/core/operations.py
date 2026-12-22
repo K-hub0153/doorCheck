@@ -45,7 +45,6 @@ def submit_mes(store, client, report):
         client.submit(report)
     except Exception:
         store.mark_mes(report, '')
-        logger.error('POS 凯木金 MES 上报失败 sn=%s', report.sn, exc_info=True)
         raise
     store.mark_mes(report, f'已过站 {client.environment} {report.sn}')
     logger.info('POS 凯木金 MES 上报成功 sn=%s', report.sn)

@@ -17,9 +17,7 @@ def load_config(path):
                 or max(levels) <= max(levels[0], levels[-1])):
             raise ValueError('brightness_percent 需要依次调亮、调暗，范围 0 至 100')
         mes = cfg['mes']
-        if mes['environment'] not in ('production', 'test', 'factory_test'):
-            raise ValueError('MES environment 仅支持 test、factory_test 或 production')
-        if mes['environment'] == 'factory_test':
+        if mes['environment'] not in ('production', 'test'):
             raise ValueError('MES 仅支持 test 或 production')
         profile = mes[mes['environment']]
         for key in ('base_url', 'username', 'password', 'prod_no', 'station_no'):
