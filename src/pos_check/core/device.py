@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import qrcode
 
 from ..utils.runtime import adb_path, resources
+from src.utils.logger import logger
 
 PACKAGE = 'com.weidian.posfixture'
 STATUS = f'/sdcard/Android/data/{PACKAGE}/files/status.json'
@@ -22,13 +23,17 @@ WINDOWS = sys.platform == 'win32'
 
 
 def adb(*args, stdin=None, timeout=15):
+    operation = str(args[2] if len(args) > 2 and args[0] == '-s' else args[0]) if args else 'adb'
     try:
         result = subprocess.run(
             [str(adb_path()), *args], input=stdin, capture_output=True, timeout=timeout,
             encoding='utf-8', errors='replace', creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except subprocess.TimeoutExpired:
+        logger.error('ADB 超时 operation=%s timeout=%ss', operation, timeout)
         raise RuntimeError('ADB 超时，请检查 USB 连接和调试授权') from None
     if result.returncode:
+        logger.error('ADB 失败 operation=%s code=%s error=%s', operation, result.returncode,
+                     (result.stderr or result.stdout or '').strip()[:250])
         # Do not include credentials or command arguments in exceptions.
         if stdin is not None:
             raise RuntimeError('Wi-Fi 指令执行失败')
@@ -50,6 +55,7 @@ def devices():
             # A rapid unplug/replug can reuse the serial but changes transport_id.
             transport = next((p.split(':', 1)[1] for p in parts if p.startswith('transport_id:')), '')
             result[parts[0]] = Connection(parts[1], transport)
+    logger.debug('ADB 设备扫描结果=%s', {serial: item.state for serial, item in result.items()})
     return result
 
 
@@ -90,6 +96,8 @@ def discover_devices():
         hint = windows_usb_hint()
         # 查询驱动期间，Windows 可能已完成 USB 枚举。
         found = devices()
+    logger.info('POS ADB 发现完成 count=%d states=%s hint=%s', len(found),
+                {serial: item.state for serial, item in found.items()}, hint or 'none')
     return found, hint
 
 
@@ -239,6 +247,7 @@ class Device:
         return status
 
     def command(self, op, arg=''):
+        logger.debug('POS 设备指令开始 serial=%s op=%s', self.serial, op)
         self.request = uuid.uuid4().hex
         args = ['am', 'start', '-W', '-n', PACKAGE + '/.Fixture', '--es', 'op', op,
                 '--es', 'id', self.request, '--es', 'arg', str(arg)]
@@ -256,6 +265,7 @@ class Device:
             if status.get('id') == self.request:
                 if status['error']:
                     raise RuntimeError(status['error'])
+                logger.debug('POS 设备指令完成 serial=%s op=%s', self.serial, op)
                 return status
             time.sleep(.2)
         raise RuntimeError(f'设备端指令 {op} 未返回结果')

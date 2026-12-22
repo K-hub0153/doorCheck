@@ -24,6 +24,7 @@ def main():
     install_crash_handlers()
     logger.info("=" * 50)
     logger.info("智能设备产测工具启动")
+    logger.info("日志文件: %s", logger.path())
     logger.info("=" * 50)
 
     # Windows下设置AppUserModelID，必须在QApplication创建之前设置

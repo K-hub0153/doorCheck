@@ -2,6 +2,7 @@
 from .device import Device, devices
 from .flow import DeviceChanged
 from ..utils.label_printer import print_label
+from src.utils.logger import logger
 
 
 def verify_connection(report, connection, disconnected):
@@ -27,8 +28,11 @@ def print_report(report, serial, printer_config, connection=None, disconnected=N
 
 
 def print_and_record(store, report, serial, printer_config, connection, session):
+    logger.info('POS 标签打印开始 serial=%s sn=%s', serial, report.sn)
     print_report(report, serial, printer_config, connection, session)
-    return store.mark_printed(report)
+    recorded = store.mark_printed(report)
+    logger.info('POS 标签打印已接受 serial=%s sn=%s recorded=%s', serial, report.sn, recorded)
+    return recorded
 
 
 def submit_mes(store, client, report):
@@ -36,9 +40,12 @@ def submit_mes(store, client, report):
     # an independent network operation, so a transient ADB change must not
     # prevent the just-printed record from being reported.
     store.mark_mes(report, '提交中')
+    logger.info('POS 凯木金 MES 开始上报 sn=%s', report.sn)
     try:
         client.submit(report)
     except Exception:
         store.mark_mes(report, '')
+        logger.error('POS 凯木金 MES 上报失败 sn=%s', report.sn, exc_info=True)
         raise
-    store.mark_mes(report, f'已过站 {client.env} {code or report.sn}')
+    store.mark_mes(report, f'已过站 {client.environment} {report.sn}')
+    logger.info('POS 凯木金 MES 上报成功 sn=%s', report.sn)

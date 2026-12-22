@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from src.qrcode_print.validators import extract_sn
+from src.utils.logger import logger
 
 STATIONS = {'functional': '功能测试', 'screen': '保压后屏幕测试'}
 # Index order matches the offline fixture's colors array.
@@ -61,6 +62,7 @@ class Flow:
 
     def step(self, key, test):
         start = datetime.now().isoformat(' ', 'seconds')
+        logger.info('POS 测试开始 serial=%s station=%s item=%s', self.report.serial, self.report.station, key)
         self.ui.progress(key, '执行中', '')
         result = 'FAIL'
         try:
@@ -72,16 +74,21 @@ class Flow:
         except (Stopped, DeviceChanged) as exc:
             self.stopped = True
             detail = str(exc)
+            logger.warning('POS 测试中断 serial=%s item=%s detail=%s', self.report.serial, key, detail)
         except Exception as exc:
             detail = str(exc) or '执行失败'
+            logger.error('POS 测试失败 serial=%s item=%s detail=%s', self.report.serial, key, detail,
+                         exc_info=True)
         self.report.items[key] = dict(results=result, detail=detail, create_time=start,
                                       update_time=datetime.now().isoformat(' ', 'seconds'))
         self.report.measured.append(key)
         self.ui.progress(key, result, detail)
+        logger.info('POS 测试结束 serial=%s item=%s result=%s', self.report.serial, key, result)
         return result == 'PASS'
 
     def run(self, ssid='', password='', *, target=None, previous=None):
         d, r, cfg = self.device, self.report, self.config
+        logger.info('POS 测试轮次开始 serial=%s station=%s target=%s', r.serial, r.station, target or 'ALL')
         if target and target not in TESTS[r.station]:
             raise ValueError('当前工序不存在该检测项')
 
@@ -145,6 +152,8 @@ class Flow:
                 self.step(key, actions[key])
         finally:
             self.step('EXIT', cleanup)
+        logger.info('POS 测试轮次结束 serial=%s station=%s passed=%s sn=%s',
+                    r.serial, r.station, r.passed, r.sn)
         return r
 
     def verify_sn(self):

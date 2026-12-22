@@ -5,6 +5,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from ..core.device import Device
 from ..core.flow import DeviceChanged, Flow, Report, Stopped
+from src.utils.logger import logger
 
 
 class Job(QThread):
@@ -18,11 +19,15 @@ class Job(QThread):
 
     def run(self):
         try:
+            logger.debug('POS 后台任务开始 type=%s', type(self).__name__)
             self.result = self.work()
         except Exception as exc:
             self.device_changed = isinstance(exc, DeviceChanged)
             self.error = str(exc) or '执行失败'
+            logger.error('POS 后台任务失败 type=%s detail=%s', type(self).__name__, self.error,
+                         exc_info=True)
         finally:
+            logger.debug('POS 后台任务结束 type=%s', type(self).__name__)
             self.work = None
 
 
@@ -45,6 +50,7 @@ class TestJob(Job):
         flow = Flow(Device(self.report.serial), self.config, self.report, self)
         report = flow.run(self.ssid, self.password, target=self.target, previous=self.previous)
         self.store.save(report)
+        logger.info('POS 测试结果已保存 serial=%s sn=%s passed=%s', report.serial, report.sn, report.passed)
         return report
 
     def progress(self, *args):

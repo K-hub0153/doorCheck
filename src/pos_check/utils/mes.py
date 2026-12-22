@@ -3,6 +3,8 @@ import time
 
 import requests
 
+from src.utils.logger import logger
+
 
 class Mes:
     """Persistent session and token handling modeled on cameraTester."""
@@ -29,6 +31,7 @@ class Mes:
         return self.base_url + '/swiftmom/api'
 
     def login(self):
+        logger.info('凯木金 MES 登录开始 environment=%s', self.environment)
         if not all((self.username, self.password, self.prod_no, self.station_no)):
             raise RuntimeError('凯木金 MES 配置不完整，请联系管理员')
         try:
@@ -45,6 +48,7 @@ class Mes:
         if not self.token:
             raise RuntimeError('凯木金 MES 登录成功但未返回 token')
         self.logged_at = time.monotonic()
+        logger.info('凯木金 MES 登录成功 environment=%s', self.environment)
 
     def _ensure_login(self):
         if not self.token or time.monotonic() - self.logged_at >= self.token_lifetime:
@@ -52,6 +56,7 @@ class Mes:
 
     def _post(self, action, body, retry_login=True):
         self._ensure_login()
+        logger.debug('凯木金 MES 请求开始 action=%s', action)
         try:
             response = self.session.post(self.api_url + '/' + action, json=body,
                                          headers={'token': self.token}, timeout=30,
@@ -68,6 +73,7 @@ class Mes:
         if response.status_code != 200 or not isinstance(data, dict) or str(data.get('msgId')) != '0':
             reason = data.get('msgStr', '') if isinstance(data, dict) else ''
             raise RuntimeError(f'凯木金 MES {action} 失败 {str(reason)[:160]}')
+        logger.debug('凯木金 MES 请求成功 action=%s', action)
         return data
 
     def submit(self, report):

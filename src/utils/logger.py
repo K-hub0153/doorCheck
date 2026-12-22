@@ -28,6 +28,7 @@ class Logger:
         os.makedirs(log_dir, exist_ok=True)
 
         log_file = os.path.join(log_dir, f'smart_{datetime.now().strftime("%Y%m%d")}.log')
+        self.log_file = log_file
 
         self._logger = logging.getLogger('SmartDevice')
         self._logger.setLevel(logging.DEBUG)
@@ -47,6 +48,10 @@ class Logger:
 
         self._logger.addHandler(file_handler)
         self._logger.addHandler(console_handler)
+
+    def path(self):
+        """Return the active application log file path."""
+        return self.log_file
 
     def debug(self, msg, *args, **kwargs):
         self._logger.debug(msg, *args, **kwargs)
