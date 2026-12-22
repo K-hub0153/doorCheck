@@ -13,7 +13,7 @@ SCREEN_COLORS = ('红色', '橙色', '黄色', '绿色', '蓝色', '靛色', '�
 COMMON = {'SN': '设备识别', 'MODE': '霸屏与生产模式'}
 TESTS = {
     'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'SPEAKER': '喇叭与音量',
-                   'MIC': '录音与回放', 'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格', 'QR': 'SN 二维码'},
+                   'MIC': '录音与回放', 'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格'},
     'screen': {**COMMON, 'SCREEN': '烤鸡与屏幕检查', 'SCAN': '机身标签核对'},
 }
 for steps in TESTS.values():
@@ -127,7 +127,7 @@ class Flow:
 
         actions = dict(WIFI=wifi, ETH=lambda: d.ethernet(cfg['ethernet_min_mbps']),
                        SPEAKER=self.speaker, MIC=self.microphone, LIGHT=self.brightness,
-                       TOUCH=self.touch, QR=self.qr, SCREEN=self.screen, SCAN=self.scan)
+                       TOUCH=self.touch, SCREEN=self.screen, SCAN=self.scan)
         # Every attempt verifies identity. Ethernet and barcode checks need no APK.
         if not self.step('SN', identify):
             return r
@@ -212,12 +212,6 @@ class Flow:
             raise RuntimeError(f'触摸超时，已完成 {count} / {total}')
         finally:
             self.device.command('leave')
-
-    def qr(self):
-        self.verify_sn()
-        self.device.qr(self.report.sn)
-        self.ui.confirm(f'POS 是否正常显示二维码和本机 SN {self.report.sn}？')
-        return f'二维码已核对  {self.report.sn}'
 
     def scan(self):
         code, error = extract_sn(self.ui.scan())

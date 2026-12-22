@@ -11,8 +11,6 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-import qrcode
-
 from ..utils.runtime import adb_path, resources
 from src.utils.logger import logger
 
@@ -361,9 +359,3 @@ class Device:
         if speed < minimum:
             raise RuntimeError(f'网口协商速率 {speed} Mbps，要求 ≥ {minimum} Mbps')
         return f'网口协商速率 {speed} Mbps'
-
-    def qr(self, sn):
-        qr = qrcode.QRCode(border=4)
-        qr.add_data(sn)
-        matrix = ''.join('1' if bit else '0' for row in qr.get_matrix() for bit in row)
-        self.command('qr', json.dumps(dict(sn=sn, matrix=matrix)))

@@ -15,7 +15,7 @@ from ..core.database import Store
 from ..core.device import WINDOWS, devices, discover_devices
 from ..core.flow import STATIONS, TESTS
 from ..core.operations import print_and_record, submit_mes
-from ..utils.config import load_config
+from ..utils.config import load_config, save_mes_station
 from ..utils.data_uploader import PosUploader
 from ..utils.mes import Mes
 from ..utils.printer_config import load_printer, protocol_for
@@ -60,8 +60,8 @@ class PosWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         root = Path(get_app_dir())
-        path = root / 'config' / 'pos_check' / 'config.yaml'
-        self.cfg = load_config(path)
+        self.config_path = root / 'config' / 'pos_check' / 'config.yaml'
+        self.cfg = load_config(self.config_path)
         self.mes_client = Mes(self.cfg['mes'])
         self.store = Store(root / 'logs' / 'pos_check.db')
         self.settings = QSettings('Weidian', 'PosCheck')
@@ -148,6 +148,16 @@ class PosWindow(QMainWindow):
         self.upload_mes = QCheckBox('上传凯木金 MES')
         self.upload_mes.setChecked(False)
         row(layout, self.start, self.stop, self.print_btn, self.upload_mes)
+        mes_profile = self.cfg['mes'][self.cfg['mes']['environment']]
+        self.mes_prod_no = QLineEdit(mes_profile.get('prod_no', ''))
+        self.mes_prod_no.setPlaceholderText('请输入 MES 工单号')
+        self.mes_prod_no.setMinimumWidth(170)
+        self.mes_station_no = QLineEdit(mes_profile.get('station_no', ''))
+        self.mes_station_no.setPlaceholderText('请输入 MES 站点号')
+        self.mes_station_no.setMinimumWidth(170)
+        self.mes_save = button('保存 MES 配置', self.save_mes_config)
+        row(layout, QLabel('工单号'), self.mes_prod_no, QLabel('站点号'), self.mes_station_no,
+            self.mes_save)
         self.statusBar().showMessage('产测数据 · 等待测试')
         self.station.currentIndexChanged.connect(self.selection_changed)
         self.device.currentIndexChanged.connect(self.selection_changed)
@@ -262,6 +272,8 @@ class PosWindow(QMainWindow):
         self.print_btn.setVisible(self.mode == 'functional')
         self.printer_button.setVisible(self.mode == 'functional')
         self.upload_mes.setVisible(self.mode == 'functional')
+        for widget in (self.mes_prod_no, self.mes_station_no, self.mes_save):
+            widget.setVisible(self.mode == 'functional')
         self.upload_mes.setChecked(False)
         self.state.setText('待测试')
         self.identity.setText('等待读取设备 SN')
@@ -285,7 +297,8 @@ class PosWindow(QMainWindow):
 
     def busy(self, running):
         for widget in (self.device, self.station, self.refresh, self.printer_button,
-                       self.screen_mode, self.upload_mes):
+                       self.screen_mode, self.upload_mes, self.mes_prod_no,
+                       self.mes_station_no, self.mes_save):
             widget.setEnabled(not running)
         self.update_start()
         self.stop.setEnabled(running and isinstance(self.job, TestJob))
@@ -493,6 +506,8 @@ class PosWindow(QMainWindow):
             # 只提示，不自动弹配置窗口；用户应通过“打印配置”按钮手动配置
             self.prompt.setText(str(exc) + '。请点击“打印配置”设置打印机。')
             return
+        if self.upload_mes.isChecked() and not self.save_mes_config(show_message=False):
+            return
         self.prompt.setText('正在复核设备 SN 并打印标签…')
         connection, session = self.connections.get(serial), self.disconnected
         mes_report = report if self.upload_mes.isChecked() else None
@@ -545,6 +560,23 @@ class PosWindow(QMainWindow):
         self.prompt.setText('标签已发送，正在上传凯木金 MES…')
         job = Job(lambda: submit_mes(self.store, self.mes_client, report))
         self.launch(job, self.mes_finished, require_session=False)
+
+    def save_mes_config(self, show_message=True):
+        environment = self.cfg['mes']['environment']
+        prod_no = self.mes_prod_no.text().strip()
+        station_no = self.mes_station_no.text().strip()
+        try:
+            save_mes_station(self.config_path, environment, prod_no, station_no)
+        except Exception as exc:
+            QMessageBox.warning(self, 'MES 配置', str(exc))
+            return False
+        profile = self.cfg['mes'][environment]
+        profile['prod_no'] = prod_no
+        profile['station_no'] = station_no
+        self.mes_client = Mes(self.cfg['mes'])
+        if show_message:
+            self.prompt.setText('MES 工单号和站点号已保存。')
+        return True
 
     def mes_finished(self, job):
         if job.error:

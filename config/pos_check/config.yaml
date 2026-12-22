@@ -19,9 +19,9 @@ printer:
 data_url: http://ishop-oqa.weidian.com/checkData/addBatch
 # 凯木金 MES 配置。界面只控制是否上传，账号和工站由管理员维护。
 mes:
-  environment: test
+  environment: production
   test:
-    base_url: http://sys.cmk.world:8089
+    base_url: http://sys.cmk.world:8089/test
     username: Test_01
     password: Test_01
     prod_no: TEST-PROD0002
@@ -34,4 +34,3 @@ mes:
     password: ''
     prod_no: ''
     station_no: ''
-    retest: false

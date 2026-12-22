@@ -40,7 +40,8 @@ class Mes:
         self.prod_no = profile.get('prod_no', '')
         self.station_no = profile.get('station_no', '')
         self.pcb_seq = profile.get('pcb_seq')
-        self.retest = profile.get('retest', False)
+        # 测试环境沿用原有配置。生产环境始终按首测上报，不读取 retest 配置。
+        self.retest = profile.get('retest', False) if self.environment == 'test' else False
         self.session = requests.Session()
         self.session.headers.update({'User-Agent': 'POSChecker/1.0'})
         self.token = ''
@@ -50,7 +51,15 @@ class Mes:
     def api_url(self):
         if not self.base_url:
             raise MesError('未配置服务器地址')
-        return self.base_url + '/swiftmom/api'
+        base = self.base_url.rstrip('/')
+        # 兼容配置填写主机、环境前缀或完整 swiftmom 路径三种形式。
+        if base.endswith('/swiftmom/api'):
+            return base
+        if base.endswith('/swiftmom'):
+            return base + '/api'
+        if self.environment == 'test' and not base.endswith('/test'):
+            base += '/test'
+        return base + '/swiftmom/api'
 
     def login(self):
         if not all((self.username, self.password, self.prod_no, self.station_no)):

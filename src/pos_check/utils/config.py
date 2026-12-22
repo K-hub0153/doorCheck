@@ -1,4 +1,8 @@
 """POS station configuration and compatibility with existing installations."""
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 import yaml
 
 
@@ -23,8 +27,10 @@ def load_config(path):
         for key in ('base_url', 'username', 'password', 'prod_no', 'station_no'):
             if not isinstance(profile.get(key), str):
                 raise ValueError(f'MES {key} 请用字符串配置')
-        if not isinstance(profile.get('retest'), bool) or not profile['base_url']:
-            raise ValueError('请检查 MES 地址和 retest 配置')
+        if not profile['base_url']:
+            raise ValueError('请检查 MES 地址配置')
+        if mes['environment'] == 'test' and not isinstance(profile.get('retest'), bool):
+            raise ValueError('请检查测试环境 retest 配置')
         # macOS preserves the previous external configuration across upgrades.
         if 'printer' not in cfg and cfg.get('label_template') == 'default':
             cfg['printer'] = {'label_templates': {'pos': 'config/label_pos.yaml'},
@@ -40,3 +46,26 @@ def load_config(path):
     except (TypeError, ValueError, KeyError) as exc:
         raise ValueError(f'请检查 {path} 中的配置，{exc}') from None
     return cfg
+
+
+def save_mes_station(path, environment, prod_no, station_no):
+    """保存前端可编辑的 MES 工单号和站点号，保留其他配置不变。"""
+    path = Path(path)
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+    except (OSError, yaml.YAMLError, UnicodeError) as exc:
+        raise ValueError('MES 配置文件无法读取') from exc
+    if not isinstance(cfg, dict) or not isinstance(cfg.get('mes'), dict):
+        raise ValueError('MES 配置格式无效')
+    profile = cfg['mes'].setdefault(environment, {})
+    if not isinstance(profile, dict):
+        raise ValueError('MES 环境配置格式无效')
+    profile['prod_no'] = prod_no
+    profile['station_no'] = station_no
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as tmp:
+        yaml.safe_dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+    try:
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
