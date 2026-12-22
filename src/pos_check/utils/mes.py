@@ -1,4 +1,5 @@
 """Kaimujin MES client used after a printed POS label is accepted."""
+import json
 import time
 
 import requests
@@ -34,13 +35,22 @@ class Mes:
         logger.info('凯木金 MES 登录开始 environment=%s', self.environment)
         if not all((self.username, self.password, self.prod_no, self.station_no)):
             raise RuntimeError('凯木金 MES 配置不完整，请联系管理员')
+        body = {'userNo': self.username, 'password': '<redacted>'}
+        url = self.api_url + '/clientLogin'
+        logger.info('凯木金 MES 请求 method=POST url=%s body=%s', url, self._json(body))
         try:
-            response = self.session.post(self.api_url + '/clientLogin',
+            response = self.session.post(url,
                                          json={'userNo': self.username, 'password': self.password},
                                          timeout=30, allow_redirects=False)
+            raw = getattr(response, 'text', '')
+            logger.info('凯木金 MES 响应 url=%s status=%s body=%s', url,
+                        response.status_code, raw)
             data = response.json()
-        except (requests.RequestException, ValueError):
+        except requests.RequestException as exc:
+            logger.error('凯木金 MES 请求异常 url=%s error=%s', url, exc, exc_info=True)
             raise RuntimeError('凯木金 MES 登录网络异常') from None
+        except ValueError:
+            raise RuntimeError('凯木金 MES 登录响应不是有效 JSON') from None
         if response.status_code != 200 or not isinstance(data, dict) or str(data.get('msgId')) != '0':
             reason = data.get('msgStr', '') if isinstance(data, dict) else ''
             raise RuntimeError(f'凯木金 MES 登录失败 {str(reason)[:160]}')
@@ -54,27 +64,51 @@ class Mes:
         if not self.token or time.monotonic() - self.logged_at >= self.token_lifetime:
             self.login()
 
-    def _post(self, action, body, retry_login=True):
+    def _post(self, action, body, retry_login=True, attempt=0):
         self._ensure_login()
-        logger.debug('凯木金 MES 请求开始 action=%s', action)
+        url = self.api_url + '/' + action
+        logger.info('凯木金 MES 请求 method=POST url=%s headers=%s body=%s',
+                    url, {'token': '<redacted>'}, self._json(body))
         try:
-            response = self.session.post(self.api_url + '/' + action, json=body,
+            response = self.session.post(url, json=body,
                                          headers={'token': self.token}, timeout=30,
                                          allow_redirects=False)
-            data = response.json()
-        except (requests.RequestException, ValueError):
+            raw = getattr(response, 'text', '')
+            logger.info('凯木金 MES 响应 url=%s status=%s body=%s', url,
+                        response.status_code, raw)
+        except requests.RequestException as exc:
+            logger.error('凯木金 MES 请求异常 url=%s error=%s', url, exc, exc_info=True)
+            if attempt == 0:
+                logger.warning('凯木金 MES 请求失败，1 秒后重试 action=%s', action)
+                time.sleep(1)
+                return self._post(action, body, retry_login=retry_login, attempt=1)
             raise RuntimeError(f'凯木金 MES {action} 网络异常') from None
+        try:
+            data = response.json()
+        except ValueError:
+            if attempt == 0:
+                logger.warning('凯木金 MES 响应解析失败，1 秒后重试 action=%s', action)
+                time.sleep(1)
+                return self._post(action, body, retry_login=retry_login, attempt=1)
+            raise RuntimeError(f'凯木金 MES {action} 响应不是有效 JSON') from None
         invalid = response.status_code in (401, 403) or (
             isinstance(data, dict) and str(data.get('msgId')) in ('401', '403'))
         if invalid and retry_login:
             self.token = ''
             self.login()
-            return self._post(action, body, retry_login=False)
+            return self._post(action, body, retry_login=False, attempt=attempt)
         if response.status_code != 200 or not isinstance(data, dict) or str(data.get('msgId')) != '0':
             reason = data.get('msgStr', '') if isinstance(data, dict) else ''
+            if attempt == 0:
+                logger.warning('凯木金 MES 业务请求失败，1 秒后重试 action=%s reason=%s', action, reason)
+                time.sleep(1)
+                return self._post(action, body, retry_login=retry_login, attempt=1)
             raise RuntimeError(f'凯木金 MES {action} 失败 {str(reason)[:160]}')
-        logger.debug('凯木金 MES 请求成功 action=%s', action)
         return data
+
+    @staticmethod
+    def _json(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
     def submit(self, report):
         if not report.passed or report.station != 'functional':
