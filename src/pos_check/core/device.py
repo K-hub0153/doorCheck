@@ -1,8 +1,10 @@
 """ADB transport, SuperRetail controls and the temporary device fixture."""
 import json
+import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -16,6 +18,7 @@ from ..utils.runtime import adb_path, resources
 PACKAGE = 'com.weidian.posfixture'
 STATUS = f'/sdcard/Android/data/{PACKAGE}/files/status.json'
 DEBUG = 'com.weidian.retail/.business.debug.DebugActivity'
+WINDOWS = sys.platform == 'win32'
 
 
 def adb(*args, stdin=None, timeout=15):
@@ -48,6 +51,46 @@ def devices():
             transport = next((p.split(':', 1)[1] for p in parts if p.startswith('transport_id:')), '')
             result[parts[0]] = Connection(parts[1], transport)
     return result
+
+
+def windows_usb_hint():
+    """只读查询已接入的 USB 调试接口。兼容 ID 在尚未装驱动时也可用。"""
+    script = r"""
+$ErrorActionPreference = 'Stop'
+Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB%'" |
+    Where-Object { $_.Present -ne $false -and
+        ($_.CompatibleID -like 'USB\Class_FF&SubClass_42&Prot_01*' -or $_.Name -match '\bADB\b') } |
+    ForEach-Object { $_.ConfigManagerErrorCode }
+"""
+    executable = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                              r'System32\WindowsPowerShell\v1.0\powershell.exe')
+    try:
+        result = subprocess.run(
+            [executable, '-NoProfile', '-NonInteractive', '-Command', script],
+            capture_output=True, timeout=4, check=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError):
+        return '无法读取 Windows 驱动状态，请在设备管理器检查 Android ADB Interface。'
+    codes = [int(code) for code in result.stdout.split() if code.isdigit()]
+    if 28 in codes:
+        return 'Windows 检测到 ADB 接口缺少驱动（代码 28），请在设备管理器安装 POS 厂商的 ADB 驱动。'
+    if any(codes):
+        return f'Windows 检测到 ADB 接口异常（代码 {max(codes)}），请在设备管理器检查驱动。'
+    if codes:
+        return 'Windows 已识别 ADB 接口，请检查 POS 调试授权、驱动绑定及其他手机助手的占用情况。'
+    return 'Windows 未检测到 ADB 接口，请确认 POS 的 OTG 模式和 USB 调试已开启，用数据线直连电脑。'
+
+
+def discover_devices():
+    """Windows 首次启动服务可能比日常轮询慢。仅启动和手动刷新时检查驱动。"""
+    if WINDOWS:
+        adb('start-server', timeout=12)
+    found = devices()
+    hint = ''
+    if WINDOWS and not found:
+        hint = windows_usb_hint()
+        # 查询驱动期间，Windows 可能已完成 USB 枚举。
+        found = devices()
+    return found, hint
 
 
 def serial_from_cpuinfo(output):

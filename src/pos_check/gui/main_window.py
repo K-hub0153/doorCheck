@@ -9,9 +9,10 @@ from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QForm
                              QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 
+from src.utils.logger import logger
 from src.utils.paths import get_app_dir
 from ..core.database import Store
-from ..core.device import devices
+from ..core.device import WINDOWS, devices, discover_devices
 from ..core.flow import STATIONS, TESTS
 from ..core.operations import print_and_record, submit_mes
 from ..utils.config import load_config
@@ -68,6 +69,9 @@ class PosWindow(QMainWindow):
         self.connections = {}
         self.disconnected = Event()
         self.probe = self.mes_dialog = None
+        self.refresh_pending = False
+        self.missed_probes = 0
+        self.scan_error = ''
         self.monitor = QTimer(self)
         self.monitor.timeout.connect(self.check_device)
         self.monitor.setInterval(1000)
@@ -178,15 +182,18 @@ class PosWindow(QMainWindow):
     def selection_changed(self):
         self.disconnected.set()
         self.disconnected = Event()
+        self.missed_probes = 0
         if self.device.currentData() in self.connections:
-            self.monitor.start()
+            self.monitor.start(1000)
+        elif WINDOWS:
+            self.monitor.start(2000)
         else:
             self.monitor.stop()
         self.reset()
 
-    def check_device(self, retries=0):
+    def check_device(self):
         serial = self.device.currentData()
-        if not serial or self.probe:
+        if self.probe or (not serial and (not WINDOWS or self.job)):
             return
         session = self.disconnected
         probe = self.probe = Job(devices)
@@ -194,19 +201,30 @@ class PosWindow(QMainWindow):
         def finished():
             self.probe = None
             probe.deleteLater()
+            if self.refresh_pending:
+                self.refresh_pending = False
+                self.discover()
+                return
             if session.is_set():
+                return
+            if not serial:
+                # 列表没有变化时保留驱动提示和多设备下拉框的当前选择。
+                if probe.error != self.scan_error or (not probe.error and probe.result != self.connections):
+                    self.show_devices(probe.result, probe.error)
                 return
             current = None if probe.error else probe.result.get(serial)
             if current and current.state == 'device':
-                # USB 总线抖动（如标签打印挤占带宽）会让 Windows 重新枚举设备，
-                # transport_id 变化但设备仍然在线，静默更新即可，不要误判断开。
+                if self.missed_probes:
+                    logger.info('POS ADB 连接恢复，之前连续 %d 次未就绪', self.missed_probes)
+                self.missed_probes = 0
                 self.connections[serial] = current
                 return
-            # 偶发探测失败先重试两次，再判定断开。
-            if retries < 2:
-                QTimer.singleShot(500, lambda: self.check_device(retries + 1))
-                return
-            self.device_lost()
+            # 只累计当前会话的连续失败，避免多条延迟重试链互相干扰。
+            self.missed_probes += 1
+            reason = probe.error or (current.state if current else '列表中无所选设备')
+            logger.warning('POS ADB 第 %d 次未就绪，%s', self.missed_probes, reason)
+            if self.missed_probes >= 3 or (current and current.state == 'unauthorized'):
+                self.device_lost()
 
         probe.finished.connect(finished)
         probe.start()
@@ -223,7 +241,8 @@ class PosWindow(QMainWindow):
         self.device.clear()
         self.connections.clear()
         self.state.setText('POS 已断开')
-        self.prompt.setText('连接已失效，打印和 MES 上传已禁用。请重新连接并刷新设备后再测试。')
+        instruction = '正在自动查找设备，连接后请重新测试。' if WINDOWS else '请重新连接并刷新设备后再测试。'
+        self.prompt.setText('连接已失效，打印和 MES 上传已禁用。' + instruction)
         self.stop.setEnabled(False)
 
     def configure_wifi(self):
@@ -242,7 +261,7 @@ class PosWindow(QMainWindow):
         return accepted
 
     def update_start(self):
-        idle = not self.job and bool(self.device.currentData())
+        idle = not self.job and not self.refresh_pending and bool(self.device.currentData())
         self.start.setEnabled(idle)
         self.wifi_button.setEnabled(idle)
         for action in self.actions.values():
@@ -308,29 +327,58 @@ class PosWindow(QMainWindow):
         job.start()
 
     def discover(self):
-        self.reset()
-        self.device.clear()
+        if self.probe:
+            # 等正在执行的 ADB 查询结束后再做完整扫描。
+            self.refresh_pending = True
+            self.busy(True)
+            return
+        if self.device.count():
+            self.device.clear()
+        else:
+            self.selection_changed()
         self.connections.clear()
+        self.monitor.stop()
         self.state.setText('正在查找 POS 设备…')
-        self.launch(Job(devices), self.found)
+        self.launch(Job(discover_devices), self.found)
 
     def found(self, job):
-        if job.error:
-            self.state.setText('ADB 启动失败')
-            self.prompt.setText(job.error)
-            return
-        self.connections = job.result.copy()
-        if len(job.result) > 1:
+        found, hint = job.result if not job.error else ({}, '')
+        self.show_devices(found, job.error, hint)
+
+    def show_devices(self, found, error='', hint=''):
+        self.scan_error = error
+        self.device.clear()
+        self.connections = found.copy() if found else {}
+        if len(self.connections) > 1:
             self.device.addItem('请选择 POS 设备')
-        for serial, connection in job.result.items():
+        for serial, connection in self.connections.items():
             state = connection.state
             label = {'device': '已连接', 'offline': '离线', 'unauthorized': '未授权'}[state]
             self.device.addItem(f'{serial} · {label}', serial if state == 'device' else None)
-        if not job.result:
+        if self.device.currentData():
+            logger.info('POS ADB 设备已就绪')
+            return
+        if WINDOWS:
+            self.monitor.start(2000)
+        suffix = ' 正在自动重扫。' if WINDOWS else ' 请刷新设备。'
+        states = {item.state for item in self.connections.values()}
+        if error:
+            self.state.setText('ADB 扫描失败')
+            message = error
+        elif not self.connections:
             self.state.setText('未发现 POS 设备')
-            self.prompt.setText('请检查 OTG、数据线和 USB 调试授权，然后刷新设备。')
-        elif not self.device.currentData():
-            self.prompt.setText('请选择已连接的 POS 设备。若显示未授权，请在 POS 上允许 USB 调试后刷新。')
+            message = hint or '请检查 OTG、数据线和 USB 调试授权。'
+        elif 'device' in states:
+            self.prompt.setText('请按 ADB 编号选择已连接的 POS 设备。')
+            return
+        elif 'unauthorized' in states:
+            self.state.setText('等待 USB 调试授权')
+            message = '请解锁 POS，在设备上允许这台电脑进行 USB 调试。'
+        else:
+            self.state.setText('POS 离线')
+            message = 'ADB 已找到设备，正在等待连接就绪。请检查 OTG 和数据线。'
+        logger.warning('POS ADB %s，%s', self.state.text(), message)
+        self.prompt.setText(message + suffix)
 
     def begin(self, target=None):
         action = self.actions[target] if target else self.start
@@ -599,7 +647,7 @@ class PosWindow(QMainWindow):
         dialog.deleteLater()
 
     def closeEvent(self, event):
-        if self.job or self.upload or self.wifi_dialog:
+        if self.job or self.upload or self.wifi_dialog or self.refresh_pending:
             self.statusBar().showMessage('请先停止测试，或等待扫描和上传结束后关闭窗口。')
             event.ignore()
         else:

@@ -14,7 +14,7 @@ from src.utils.label_template import load_product_template
 from src.utils.paths import get_app_dir
 from .controls import Dropdown
 from ..utils.printer_config import detect_dpi, load_printer, printer_names, protocol_for, save_printer
-from ..utils.label_printer import render_label, print_label
+from ..utils.label_printer import normalize_pos_template, render_label, print_label
 
 SAMPLE_SN = 'TEST123456'
 
@@ -37,7 +37,7 @@ class PosPrinterDialog(QDialog):
         self.setMinimumWidth(550)
 
         # 加载模板配置（label_pos.yaml）
-        layout = load_product_template(printer_config, 'pos')
+        layout = normalize_pos_template(load_product_template(printer_config, 'pos'))
 
         # 加载打印机名称和协议（config.yaml 的 printer 节）
         try:
@@ -81,8 +81,8 @@ class PosPrinterDialog(QDialog):
         self.dpi_combo = Dropdown()
         self.dpi_combo.addItems(['203', '300', '600'])
         self.scale_spin = spin(layout.get('print_scale', 1), 0.1, 3, 0.05, ' ×')
-        self.width_spin = spin(layout.get('paper_width', 50), 10, 200)
-        self.height_spin = spin(layout.get('paper_height', 30), 10, 200)
+        self.width_spin = spin(layout['paper_width_mm'], 10, 200)
+        self.height_spin = spin(layout['paper_height_mm'], 10, 200)
         self.offset_x_spin = spin(layout.get('offset_x_mm', 0), -50, 50, 0.1)
         self.offset_y_spin = spin(layout.get('offset_y_mm', 0), -50, 50, 0.1)
         controls = [('分辨率 (DPI)', self.dpi_combo), ('整体缩放', self.scale_spin),
@@ -129,10 +129,10 @@ class PosPrinterDialog(QDialog):
         self.auto_radio.toggled.connect(self.update_protocol)
         self.printer_combo.activated[str].connect(self.select_printer)
         self.printer_combo.lineEdit().textEdited.connect(self.detect_typed_dpi)
+        # 首次选择打印机时允许驱动识别结果覆盖默认值，重新打开时保留手动设置。
+        self.set_dpi(layout['dpi'])
         self.printer_combo.setEditText(printer_settings.get('printer_name', ''))
         self.scan_printers()
-        # 从模板读取 DPI
-        self.set_dpi(layout.get('design_dpi', 203))
         self.update_preview()
 
     def scan_printers(self):
@@ -180,8 +180,8 @@ class PosPrinterDialog(QDialog):
 
     def template_values(self):
         """返回模板参数（用于预览和测试打印）"""
-        return dict(design_dpi=int(self.dpi_combo.currentText()),
-                    paper_width=self.width_spin.value(), paper_height=self.height_spin.value(),
+        return dict(dpi=int(self.dpi_combo.currentText()),
+                    paper_width_mm=self.width_spin.value(), paper_height_mm=self.height_spin.value(),
                     print_scale=self.scale_spin.value(), offset_x_mm=self.offset_x_spin.value(),
                     offset_y_mm=self.offset_y_spin.value())
 
@@ -235,13 +235,8 @@ class PosPrinterDialog(QDialog):
             except Exception as exc:
                 raise ValueError(f'无法读取标签模板: {exc}')
 
-            # 更新模板参数
-            template['design_dpi'] = template_params['design_dpi']
-            template['paper_width'] = template_params['paper_width']
-            template['paper_height'] = template_params['paper_height']
-            template['print_scale'] = template_params['print_scale']
-            template['offset_x_mm'] = template_params['offset_x_mm']
-            template['offset_y_mm'] = template_params['offset_y_mm']
+            normalize_pos_template(template)
+            template.update(template_params)
 
             # 原子写入
             with NamedTemporaryFile(dir=full_path.parent, mode='w', encoding='utf-8', delete=False) as tmp:

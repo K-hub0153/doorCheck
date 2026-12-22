@@ -10,23 +10,39 @@ from src.utils.label_template import (apply_print_transform, load_product_templa
 from .printer_config import load_printer, protocol_for
 
 
-def render_label(sn, printer_config, settings):
-    template = load_product_template(printer_config, 'pos')
-    # 支持临时覆盖模板参数（用于打印配置界面的预览和测试打印）
-    override = printer_config.get('_override_template', {})
-    # 打印参数从 label_pos.yaml 读取，settings 只包含 printer_name 和 protocol
-    dpi = override.get('design_dpi', template.get('design_dpi', 203))
-    width = override.get('paper_width', template.get('paper_width', 50))
-    height = override.get('paper_height', template.get('paper_height', 30))
-    scale = override.get('print_scale', template.get('print_scale', 1))
+def normalize_pos_template(template):
+    """补齐 POS 打印参数，保留模板自身的坐标和尺寸。"""
+    template.setdefault('design_dpi', 203)
+    # 旧版配置页将打印机 DPI 写入 design_dpi，但没有换算原来的 203 DPI 坐标。
+    if 'dpi' not in template:
+        template['dpi'] = template['design_dpi']
+        template['design_dpi'] = 203
+    template.setdefault('paper_width_mm', template.get('paper_width', 50))
+    template.setdefault('paper_height_mm', template.get('paper_height', 30))
+    return template
+
+
+def _render_label(sn, printer_config):
+    template = normalize_pos_template(load_product_template(printer_config, 'pos'))
+    # 试打和正式打印使用相同的输出参数，保留模板原始坐标和画布尺寸。
+    output = {**template, **printer_config.get('_override_template', {})}
+    dpi = output['dpi']
+    width, height = output['paper_width_mm'], output['paper_height_mm']
+    scale = output.get('print_scale', 1)
     design_width = template.get('paper_width', width)
     design_height = template.get('paper_height', height)
-    if not (100 <= dpi <= 2400 and 0.1 <= scale <= 3 and
+    if not (100 <= dpi <= 2400 and 100 <= template['design_dpi'] <= 2400 and 0.1 <= scale <= 3 and
             10 <= width <= 200 and 10 <= height <= 200 and
             0 < design_width <= 200 and 0 < design_height <= 200 and
             max(width * height * max(1, scale ** 2), design_width * design_height)
             * (dpi / 25.4) ** 2 <= 25_000_000):
         raise ValueError('标签尺寸或分辨率超出可打印范围')
+    if dpi <= 300:
+        # 只调文字蒙版，保留显式指定的字段阈值。整点描边容易糊住小字内部空隙。
+        threshold = template.get('low_dpi_text_threshold', 192)
+        for field in template['fields']:
+            if field.get('type') != 'qrcode':
+                field.setdefault('text_threshold', threshold)
     image = render_template(template, dpi, width, height, sn)
     mark = template.get('product_mark')
     if mark:
@@ -40,23 +56,20 @@ def render_label(sn, printer_config, settings):
             symbol = source.convert('L').resize((w, h), Image.Resampling.LANCZOS)
             image.paste(symbol.point(lambda v: 255 if v >= template.get('threshold', 160) else 0,
                                      mode='1'), (x, y))
-    # 合并 template 和 override，用于 apply_print_transform
-    transform_config = dict(template)
-    transform_config.update(override)
-    image = apply_print_transform(image, dpi, transform_config)
+    image = apply_print_transform(image, dpi, output)
     # PIL may store white canvas pixels as either 1 or 255 after scaling.
-    return image.point(lambda v: 255 if v else 0)
+    return image.point(lambda v: 255 if v else 0), width, height
+
+
+def render_label(sn, printer_config, settings):
+    image, _, _ = _render_label(sn, printer_config)
+    return image
 
 
 def label_commands(sn, printer_config, settings):
     protocol = protocol_for(settings)
-    image = render_label(sn, printer_config, settings)
+    image, width, height = _render_label(sn, printer_config)
     if protocol == 'tspl':
-        # 从模板读取纸张尺寸（支持 override）
-        template = load_product_template(printer_config, 'pos')
-        override = printer_config.get('_override_template', {})
-        width = override.get('paper_width', template.get('paper_width', 50))
-        height = override.get('paper_height', template.get('paper_height', 30))
         return tspl_bitmap(image, width, height)
     # A ZPL set bit prints black. PIL stores black as zero in mode 1.
     pixels = image.point(lambda v: 255 - v).tobytes()
