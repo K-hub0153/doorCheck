@@ -31,14 +31,13 @@ def print_and_record(store, report, serial, printer_config, connection, session)
     return store.mark_printed(report)
 
 
-def submit_mes(store, client, report, connection, session, account, secret, code):
-    def check():
-        verify_connection(report, connection, session)
-
-    check()
+def submit_mes(store, client, report):
+    # Printing has already verified the device and accepted the label.  MES is
+    # an independent network operation, so a transient ADB change must not
+    # prevent the just-printed record from being reported.
     store.mark_mes(report, '提交中')
     try:
-        client.submit(report, account, secret, code, before_create=check)
+        client.submit(report)
     except Exception:
         store.mark_mes(report, '')
         raise

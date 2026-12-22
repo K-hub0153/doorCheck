@@ -4,8 +4,8 @@ from threading import Event
 
 from PyQt5.QtCore import QSettings, QTimer, Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout,
-                             QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QHBoxLayout,
+                             QHeaderView, QLabel, QLineEdit, QMainWindow,
                              QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 
@@ -19,7 +19,6 @@ from ..utils.config import load_config
 from ..utils.data_uploader import PosUploader
 from ..utils.mes import Mes
 from ..utils.printer_config import load_printer, protocol_for
-from .account_dialog import AccountDialog
 from .controls import Dropdown
 from .printer_config_dialog import PosPrinterDialog
 from .wifi_dialog import WifiDialog
@@ -63,12 +62,13 @@ class PosWindow(QMainWindow):
         root = Path(get_app_dir())
         path = root / 'config' / 'pos_check' / 'config.yaml'
         self.cfg = load_config(path)
+        self.mes_client = Mes(self.cfg['mes'])
         self.store = Store(root / 'logs' / 'pos_check.db')
         self.settings = QSettings('Weidian', 'PosCheck')
         self.job = self.upload = self.report = None
         self.connections = {}
         self.disconnected = Event()
-        self.probe = self.mes_dialog = None
+        self.probe = None
         self.refresh_pending = False
         self.missed_probes = 0
         self.scan_error = ''
@@ -145,17 +145,9 @@ class PosWindow(QMainWindow):
         self.start.setObjectName('primary')
         self.stop = button('停止并恢复', self.cancel)
         self.print_btn = button('打印标签', self.print_label)
-        self.mes = button('手动上传 MES', self.submit)
-        self.route = QLabel()
-        self.route.setWordWrap(True)
-        self.route.setMinimumWidth(235)
-        self.environment = self.cfg['mes']['environment']
-        self.account_key = f'mes/{self.environment}/user'
-        self.account = self.settings.value(self.account_key, '', type=str)
-        self.secret = ''
-        self.configure = button('MES 账号配置', self.configure_account)
-        self.update_account()
-        row(layout, self.start, self.stop, self.print_btn, self.route, self.configure, self.mes)
+        self.upload_mes = QCheckBox('上传凯木金 MES')
+        self.upload_mes.setChecked(False)
+        row(layout, self.start, self.stop, self.print_btn, self.upload_mes)
         self.statusBar().showMessage('产测数据 · 等待测试')
         self.station.currentIndexChanged.connect(self.selection_changed)
         self.device.currentIndexChanged.connect(self.selection_changed)
@@ -234,8 +226,6 @@ class PosWindow(QMainWindow):
         self.monitor.stop()
         if self.wifi_dialog:
             self.wifi_dialog.reject()
-        if self.mes_dialog:
-            self.mes_dialog.reject()
         if isinstance(self.job, TestJob):
             self.job.cancel.set()
         self.device.clear()
@@ -269,9 +259,10 @@ class PosWindow(QMainWindow):
 
     def reset(self):
         self.report = None
-        self.mes_sent = False
         self.print_btn.setVisible(self.mode == 'functional')
         self.printer_button.setVisible(self.mode == 'functional')
+        self.upload_mes.setVisible(self.mode == 'functional')
+        self.upload_mes.setChecked(False)
         self.state.setText('待测试')
         self.identity.setText('等待读取设备 SN')
         self.wifi_button.setVisible(self.mode == 'functional')
@@ -289,26 +280,23 @@ class PosWindow(QMainWindow):
         self.grid.scrollToTop()
         self.hide_inputs()
         self.busy(bool(self.job))
-        client = Mes(self.cfg['mes'], self.mode)
-        self.route.setText(f'MES  {client.env}  ·  {client.prod}  /  {client.number}')
         self.prompt.setText('请给 POS 插入网线，准备按提示进行检测。' if self.mode == 'functional'
                             else '请先选择屏幕切色方式。一键测试先检查屏幕，再扫描机身标签。')
 
     def busy(self, running):
-        for widget in (self.device, self.station, self.refresh, self.configure,
-                       self.printer_button, self.screen_mode):
+        for widget in (self.device, self.station, self.refresh, self.printer_button,
+                       self.screen_mode, self.upload_mes):
             widget.setEnabled(not running)
         self.update_start()
         self.stop.setEnabled(running and isinstance(self.job, TestJob))
         current = bool(not running and self.report and self.report.serial == self.device.currentData()
                        and self.report.station == self.mode and self.report.passed)
-        self.mes.setEnabled(current and not self.mes_sent)
         self.print_btn.setEnabled(current and self.report.can_print)
         missing = self.report.missing if self.report else self.keys
         self.print_btn.setToolTip('未通过或未测试 · ' + '、'.join(TESTS[self.mode][key] for key in missing)
                                   if missing else '打印当前 POS 的机身标签')
 
-    def launch(self, job, done):
+    def launch(self, job, done, *, require_session=True):
         session = self.disconnected
         self.job = job
         self.busy(True)
@@ -316,7 +304,7 @@ class PosWindow(QMainWindow):
         def finished():
             self.job = None
             self.busy(False)
-            if not session.is_set():
+            if not require_session or not session.is_set():
                 if job.device_changed:
                     self.device_lost()
                 else:
@@ -466,17 +454,14 @@ class PosWindow(QMainWindow):
             self.prompt.setText(job.error)
             return
         if not self.report.sn:
-            self.mes_sent = False
             self.identity.setText('等待读取设备 SN')
         for key in self.keys:
             if key not in self.report.items:
                 self.progress(key, '待测', '')
         failures = [key for key, item in self.report.items.items() if item['results'] == 'FAIL']
         if self.report.passed:
-            self.state.setText('PASS · 已过站' if self.mes_sent else 'PASS')
+            self.state.setText('PASS')
             message = '功能检测全部通过，可打印标签。' if self.report.can_print else '屏幕工序全部通过。'
-            if not self.mes_sent:
-                message += '请核对工单和工站，再手动上传 MES。'
             self.prompt.setText(message)
         elif failures:
             self.state.setText('FAIL')
@@ -510,6 +495,7 @@ class PosWindow(QMainWindow):
             return
         self.prompt.setText('正在复核设备 SN 并打印标签…')
         connection, session = self.connections.get(serial), self.disconnected
+        mes_report = report if self.upload_mes.isChecked() else None
 
         job = Job(lambda: print_and_record(self.store, report, serial, self.cfg['printer'],
                                            connection, session))
@@ -518,6 +504,11 @@ class PosWindow(QMainWindow):
         def queue_upload():
             if job.result:
                 self.send_data(report.id)
+                if mes_report:
+                    # Run after the print job's normal finished handler has
+                    # released self.job.  This must survive an ADB change
+                    # after the spooler accepted the label.
+                    QTimer.singleShot(0, lambda: self.start_mes(mes_report))
 
         job.finished.connect(queue_upload)
         self.launch(job, self.printed)
@@ -549,79 +540,24 @@ class PosWindow(QMainWindow):
         if self.pending_uploads:
             self.send_data(self.pending_uploads.pop(0))
 
-    def update_account(self):
-        self.configure.setToolTip('当前工号 · ' + self.account if self.account else '设置 MES 工号和密码')
-        self.configure.setText('MES 账号配置' + (f' · {self.account[:12]}' if self.account else ''))
+    def start_mes(self, report):
+        """Upload only after the label spooler accepted the print job."""
+        self.prompt.setText('标签已发送，正在上传凯木金 MES…')
+        job = Job(lambda: submit_mes(self.store, self.mes_client, report))
+        self.launch(job, self.mes_finished, require_session=False)
 
-    def configure_account(self):
-        dialog = AccountDialog(self, self.environment, self.account, self.secret)
-        if dialog.exec_() == QDialog.Accepted:
-            self.account = dialog.user.text().strip()
-            self.secret = dialog.password.text() if self.account else ''
-            self.settings.setValue(self.account_key, self.account)
-            self.update_account()
-        dialog.password.clear()
-        dialog.deleteLater()
-
-    def submit(self):
-        report = self.report
-        if not self.mes.isEnabled() or not report or report.serial != self.device.currentData():
-            return
-        connection, session = self.connections.get(report.serial), self.disconnected
-        client = Mes(self.cfg['mes'], report.station)
-        dialog = self.mes_dialog = QDialog(self)
-        dialog.setWindowTitle('确认 MES 过站')
-        form = QFormLayout(dialog)
-        form.addRow('环境', QLabel(f'{client.env}  {client.url}'))
-        form.addRow('工单 / 工站', QLabel(f'{client.prod} / {client.number}'))
-        form.addRow('设备 SN', QLabel(report.sn))
-        sample = Dropdown(dialog)
-        sample.addItem('使用设备 SN', '')
-        if client.samples:
-            for code in client.samples:
-                sample.addItem(code, code)
-            form.addRow('测试环境条码', sample)
-        else:
-            sample.hide()
-        user, password = QLineEdit(self.account), QLineEdit(self.secret)
-        user.textEdited.connect(password.clear)
-        password.setEchoMode(QLineEdit.Password)
-        form.addRow('工号', user)
-        form.addRow('密码', password)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText('确认上传')
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-        result = dialog.exec_()
-        self.mes_dialog = None
-        if result != QDialog.Accepted or session.is_set():
-            dialog.deleteLater()
-            return
-        account, secret = user.text().strip(), password.text()
-        code = sample.currentData()
-        password.clear()
-        dialog.deleteLater()
-
-        job = Job(lambda: submit_mes(self.store, client, report, connection, session, account, secret, code))
-        self.prompt.setText('正在提交 MES，请勿重复操作。')
-        self.launch(job, self.submitted)
-
-    def submitted(self, job):
+    def mes_finished(self, job):
         if job.error:
-            self.prompt.setText(job.error)
+            self.prompt.setText('凯木金 MES 上传失败 · ' + job.error)
         else:
-            self.mes_sent = True
-            self.mes.setEnabled(False)
-            self.state.setText('PASS · 已过站')
-            self.prompt.setText('MES 已确认过站，可以开始下一台。')
+            self.prompt.setText('标签已发送，凯木金 MES 上传成功。')
 
     def history(self):
         dialog = QDialog(self)
         dialog.resize(950, 490)
         dialog.setWindowTitle('最近 100 次记录 · 双击查看详情')
         layout = QVBoxLayout(dialog)
-        grid = table(['时间', 'SN', '工序', '结果', '产测上传', 'MES'])
+        grid = table(['时间', 'SN', '工序', '结果', '产测上传'])
         layout.addWidget(grid)
         rows = self.store.recent()
         grid.setRowCount(len(rows))
@@ -630,7 +566,7 @@ class PosWindow(QMainWindow):
             result = 'PASS' if passed else ('FAIL' if any(v['results'] == 'FAIL' for v in items.values()) else '未完成')
             local = '未打印' if passed and mode == 'functional' else '仅本地'
             values = [created, sn, STATIONS[mode], result,
-                      {None: local, 0: '已打印 · 待补传', 1: '已上传'}[sent], mes or '未上传']
+                      {None: local, 0: '已打印 · 待补传', 1: '已上传'}[sent]]
             for column, value in enumerate(values):
                 grid.setItem(index, column, QTableWidgetItem(value))
 

@@ -19,11 +19,13 @@ def load_config(path):
         mes = cfg['mes']
         if mes['environment'] not in ('production', 'test', 'factory_test'):
             raise ValueError('MES environment 仅支持 test、factory_test 或 production')
-        profile = mes['production' if mes['environment'] == 'production' else 'test']
-        for key in ('functional', 'screen', 'prodNo'):
-            if not isinstance(profile[key], str):
-                raise ValueError(f'MES {key} 请用引号包裹字符串')
-        if not isinstance(mes['retest'], bool) or not mes['urls'][mes['environment']]:
+        if mes['environment'] == 'factory_test':
+            raise ValueError('MES 仅支持 test 或 production')
+        profile = mes[mes['environment']]
+        for key in ('base_url', 'username', 'password', 'prod_no', 'station_no'):
+            if not isinstance(profile.get(key), str):
+                raise ValueError(f'MES {key} 请用字符串配置')
+        if not isinstance(profile.get('retest'), bool) or not profile['base_url']:
             raise ValueError('请检查 MES 地址和 retest 配置')
         # macOS preserves the previous external configuration across upgrades.
         if 'printer' not in cfg and cfg.get('label_template') == 'default':

@@ -1,50 +1,83 @@
-"""Manual MES station submission."""
+"""Kaimujin MES client used after a printed POS label is accepted."""
+import time
+
 import requests
 
 
 class Mes:
-    def __init__(self, config, station):
-        self.env = config['environment']
-        self.url = config['urls'][self.env].rstrip('/')
-        route = config['production' if self.env == 'production' else 'test']
-        self.prod = route['prodNo']
-        self.station = station
-        self.number = route[station]
-        self.retest = config['retest']
-        self.samples = route.get('samples', []) if self.env != 'production' else []
+    """Persistent session and token handling modeled on cameraTester."""
+    token_lifetime = 30 * 60
 
-    def post(self, action, body, token=None):
-        headers = {'token': token} if token else {}
+    def __init__(self, config):
+        self.environment = config.get('environment', 'test')
+        profile = config.get('production' if self.environment == 'production' else 'test', {})
+        self.base_url = str(profile.get('base_url', '')).rstrip('/')
+        self.username = str(profile.get('username', ''))
+        self.password = str(profile.get('password', ''))
+        self.prod_no = str(profile.get('prod_no', ''))
+        self.station_no = str(profile.get('station_no', ''))
+        self.retest = bool(profile.get('retest', False))
+        self.session = requests.Session()
+        self.session.headers.update({'User-Agent': 'POSChecker/1.0'})
+        self.token = ''
+        self.logged_at = 0.0
+
+    @property
+    def api_url(self):
+        if not self.base_url:
+            raise RuntimeError('凯木金 MES 未配置服务器地址')
+        return self.base_url + '/swiftmom/api'
+
+    def login(self):
+        if not all((self.username, self.password, self.prod_no, self.station_no)):
+            raise RuntimeError('凯木金 MES 配置不完整，请联系管理员')
         try:
-            response = requests.post(f'{self.url}/api/{action}', headers=headers,
-                                     json=body, timeout=12, allow_redirects=False)
-            if response.status_code != 200:
-                raise RuntimeError(f'MES {action} HTTP {response.status_code}')
+            response = self.session.post(self.api_url + '/clientLogin',
+                                         json={'userNo': self.username, 'password': self.password},
+                                         timeout=30, allow_redirects=False)
             data = response.json()
         except (requests.RequestException, ValueError):
-            raise RuntimeError(f'MES {action} 网络异常或响应无效，请先核对过站状态') from None
-        if not isinstance(data, dict) or str(data.get('msgId')) != '0':
+            raise RuntimeError('凯木金 MES 登录网络异常') from None
+        if response.status_code != 200 or not isinstance(data, dict) or str(data.get('msgId')) != '0':
             reason = data.get('msgStr', '') if isinstance(data, dict) else ''
-            raise RuntimeError(f'MES {action} 失败 {str(reason)[:160]}')
+            raise RuntimeError(f'凯木金 MES 登录失败 {str(reason)[:160]}')
+        self.token = str(data.get('token', ''))
+        if not self.token:
+            raise RuntimeError('凯木金 MES 登录成功但未返回 token')
+        self.logged_at = time.monotonic()
+
+    def _ensure_login(self):
+        if not self.token or time.monotonic() - self.logged_at >= self.token_lifetime:
+            self.login()
+
+    def _post(self, action, body, retry_login=True):
+        self._ensure_login()
+        try:
+            response = self.session.post(self.api_url + '/' + action, json=body,
+                                         headers={'token': self.token}, timeout=30,
+                                         allow_redirects=False)
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            raise RuntimeError(f'凯木金 MES {action} 网络异常') from None
+        invalid = response.status_code in (401, 403) or (
+            isinstance(data, dict) and str(data.get('msgId')) in ('401', '403'))
+        if invalid and retry_login:
+            self.token = ''
+            self.login()
+            return self._post(action, body, retry_login=False)
+        if response.status_code != 200 or not isinstance(data, dict) or str(data.get('msgId')) != '0':
+            reason = data.get('msgStr', '') if isinstance(data, dict) else ''
+            raise RuntimeError(f'凯木金 MES {action} 失败 {str(reason)[:160]}')
         return data
 
-    def submit(self, report, user, password, sample='', *, before_create=None):
-        if not report.passed or report.station != self.station:
-            raise ValueError('只允许提交当前工站完整 PASS 的结果')
-        if not all((user, password, self.prod, self.number)):
-            raise ValueError('请检查 MES 账号、密码、工单和工站配置')
-        if sample and sample not in self.samples:
-            raise ValueError('当前环境不允许该测试条码')
-        token = self.post('clientLogin', dict(userNo=user, password=password)).get('token')
-        if not token:
-            raise RuntimeError('登录成功但未返回 token')
-        route = dict(pcbSeq=sample or report.sn, prodNo=self.prod, stationNo=self.number)
-        self.post('checkRoute', dict(route, retest=self.retest), token)
+    def submit(self, report):
+        if not report.passed or report.station != 'functional':
+            raise ValueError('只允许提交功能测试完整 PASS 的结果')
+        route = {'pcbSeq': report.sn, 'prodNo': self.prod_no, 'stationNo': self.station_no}
+        self._post('checkRoute', dict(route, retest=self.retest))
         items = [f'{key}:PASS' for key in report.items]
         if report.mac:
             items.append('wifimac:' + report.mac)
-        body = dict(route, result='PASS', userNo=user, remark='{}{}{}', testItem=','.join(items),
-                    weight=0, packNo='', rmk1='', rmk2='', rmk3='', rmk4='')
-        if before_create:
-            before_create()
-        self.post('createRoute', body, token)
+        self._post('createRoute', dict(
+            route, result='PASS', userNo=self.username, remark='{}{}{}',
+            testItem=','.join(items), weight=0, packNo='', rmk1='', rmk2='', rmk3='', rmk4=''))

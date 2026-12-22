@@ -17,19 +17,20 @@ printer:
   protocol: auto          # auto / zpl / tspl
 # 主控同款接口，独立于 MES。失败的批次自动留存补传。
 data_url: http://ishop-oqa.weidian.com/checkData/addBatch
+# 凯木金 MES 配置。界面只控制是否上传，账号和工站由管理员维护。
 mes:
-  environment: test   # test / factory_test / production，切换后重启
-  urls:
-    test: http://sys.cmk.world:8089/test/swiftmom
-    factory_test: http://172.19.3.7:8095/swiftmom
-    production: http://172.19.3.7:8089/swiftmom
+  environment: test
   test:
-    prodNo: TEST-PROD0002
-    functional: station4_NPI1
-    screen: PO5_NPI1
-    samples: [TEST-SN-0371, TEST-SN-0372, TEST-SN-0373, TEST-SN-0374, TEST-SN-0375]
+    base_url: http://sys.cmk.world:8089
+    username: Test_01
+    password: Test_01
+    prod_no: TEST-PROD0002
+    station_no: station4_NPI1
+    retest: true
   production:
-    prodNo: ''
-    functional: ''
-    screen: ''
-  retest: false
+    base_url: http://172.19.3.7:8089
+    username: ''
+    password: ''
+    prod_no: ''
+    station_no: ''
+    retest: false
