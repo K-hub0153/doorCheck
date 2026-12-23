@@ -12,8 +12,9 @@ STATIONS = {'functional': '功能测试', 'screen': '保压后屏幕测试'}
 SCREEN_COLORS = ('红色', '橙色', '黄色', '绿色', '蓝色', '靛色', '紫色', '白色', '黑色')
 COMMON = {'SN': '设备识别', 'MODE': '霸屏与生产模式'}
 TESTS = {
-    'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'SPEAKER': '喇叭与音量',
-                   'MIC': '录音与回放', 'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格'},
+    'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'USB': 'USB 接口（2 个）',
+                   'SPEAKER': '喇叭与音量', 'MIC': '录音与回放', 'HEADPHONE': '3.5 mm 耳机接口',
+                   'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格'},
     'screen': {**COMMON, 'SCREEN': '烤鸡与屏幕检查', 'SCAN': '机身标签核对'},
 }
 for steps in TESTS.values():
@@ -126,12 +127,13 @@ class Flow:
             return '已卸载产测程序，霸屏状态已复核'
 
         actions = dict(WIFI=wifi, ETH=lambda: d.ethernet(cfg['ethernet_min_mbps']),
-                       SPEAKER=self.speaker, MIC=self.microphone, LIGHT=self.brightness,
+                       USB=self.usb, SPEAKER=self.speaker, MIC=self.microphone,
+                       HEADPHONE=self.headphone, LIGHT=self.brightness,
                        TOUCH=self.touch, SCREEN=self.screen, SCAN=self.scan)
-        # Every attempt verifies identity. Ethernet and barcode checks need no APK.
+        # Every attempt verifies identity. Some checks need no APK.
         if not self.step('SN', identify):
             return r
-        independent = {'ETH', 'SCAN'}
+        independent = {'ETH', 'USB', 'SCAN'}
         if target == 'SN':
             return r
         if target in independent:
@@ -160,15 +162,38 @@ class Flow:
         if self.device.sn() != self.report.sn:
             raise DeviceChanged('设备 SN 已变化，请重新开始')
 
+    def usb(self):
+        ports = {}
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            ports.update(self.device.usb_ports())
+            detail = '、'.join(f'{port} ({size})' for port, size in sorted(ports.items()))
+            if len(ports) >= 2:
+                self.verify_sn()
+                return '已识别两个 USB 口 · ' + detail
+            hint = (f'已识别 {detail}，请换到另一个 USB 口或插入第二只 U 盘。' if ports
+                    else '保持电脑连接，请在另外两个 USB 口直插 U 盘，可用一只盘依次换口。')
+            self.ui.progress('USB', '执行中', f'{len(ports)}/2 · {hint}')
+            self.ui.pause(1)
+        raise RuntimeError(f'USB 超时，已识别 {len(ports)}/2 个接口，请检查 U 盘和插口')
+
     def speaker(self):
-        high = self.device.command('louder')['value']
-        self.ui.pause(1.5)
-        low = self.device.command('quieter')['value']
-        self.ui.pause(1.5)
-        if not high > low > 0:
-            raise RuntimeError('音量调节异常')
-        self.ui.confirm('喇叭是否先响后轻，两次声音均清晰无杂音？')
-        return f'音量 {high} → {low}，听检通过'
+        for op, expected in [('quieter', 10), ('louder', 15)]:
+            self.ui.progress('SPEAKER', '执行中', f'请听喇叭声音 · 音量 {expected}，请勿佩戴耳机')
+            actual = self.device.command(op)['value']
+            if actual != expected:
+                raise RuntimeError(f'音量设置未生效，目标 {expected}，实际 {actual}')
+            self.ui.pause(1.5)
+        self.ui.confirm('喇叭是否先小声后大声（10 → 15），两次声音均清晰无杂音？')
+        return '音量 10 → 15，听检通过'
+
+    def headphone(self):
+        self.ui.progress('HEADPHONE', '执行中', '请听 3.5 mm 耳机中的测试音。')
+        self.ui.pause(1)
+        self.device.command('headphone')
+        self.ui.pause(2)
+        self.ui.confirm('耳机里能听到测试音吗？')
+        return '人工确认耳机有声'
 
     def microphone(self):
         self.ui.progress('MIC', '执行中', '请对 POS 说话，录制 4 秒后自动回放')

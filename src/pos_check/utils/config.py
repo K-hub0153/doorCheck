@@ -21,6 +21,8 @@ def load_config(path):
                 or max(levels) <= max(levels[0], levels[-1])):
             raise ValueError('brightness_percent 需要依次调亮、调暗，范围 0 至 100')
         mes = cfg['mes']
+        if not isinstance(mes.setdefault('upload', False), bool):
+            raise ValueError('mes.upload 仅支持 true 或 false')
         if mes['environment'] not in ('production', 'test'):
             raise ValueError('MES 仅支持 test 或 production')
         profile = mes[mes['environment']]
@@ -48,8 +50,8 @@ def load_config(path):
     return cfg
 
 
-def save_mes_station(path, environment, prod_no, station_no):
-    """保存前端可编辑的 MES 工单号和站点号，保留其他配置不变。"""
+def save_mes_station(path, environment, *, upload, base_url, username, password, prod_no, station_no):
+    """保存上传开关与当前环境的工位配置，保留测试条码和其他配置。"""
     path = Path(path)
     try:
         cfg = yaml.safe_load(path.read_text(encoding='utf-8')) or {}
@@ -60,8 +62,9 @@ def save_mes_station(path, environment, prod_no, station_no):
     profile = cfg['mes'].setdefault(environment, {})
     if not isinstance(profile, dict):
         raise ValueError('MES 环境配置格式无效')
-    profile['prod_no'] = prod_no
-    profile['station_no'] = station_no
+    cfg['mes']['upload'] = upload
+    profile.update(base_url=base_url, username=username, password=password,
+                   prod_no=prod_no, station_no=station_no)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as tmp:
         yaml.safe_dump(cfg, tmp, allow_unicode=True, sort_keys=False)
@@ -69,3 +72,4 @@ def save_mes_station(path, environment, prod_no, station_no):
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+    return cfg['mes']

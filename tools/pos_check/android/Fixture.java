@@ -20,7 +20,8 @@ public final class Fixture extends Activity {
     private final Runnable watchdog = this::finish;
     private final Runnable stopStress = this::stopLoad;
     private AudioManager audio;
-    private int originalVolume;
+    private int originalVolume = -1;
+    private final Runnable stopTone = this::releaseTone;
     private ToneGenerator tone;
     private MediaRecorder recorder;
     private MediaPlayer player;
@@ -45,7 +46,6 @@ public final class Fixture extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().getDecorView().setSystemUiVisibility(5894); // immersive sticky
         audio = getSystemService(AudioManager.class);
-        originalVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         clip = new File(getCacheDir(), "mic.m4a");
         command(getIntent());
     }
@@ -92,17 +92,12 @@ public final class Fixture extends Activity {
                 case "wifi":
                     connect(new JSONObject(arg));
                     show("正在连接 Wi-Fi"); break;
-                case "louder":
                 case "quieter":
-                    int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                    int volume = action.equals("louder") ? max * 3 / 4 : max / 3;
-                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, volume, 0);
-                    result = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    show("喇叭检测  " + result + " / " + max);
-                    if (tone != null) tone.release();
-                    tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 85);
-                    if (!tone.startTone(ToneGenerator.TONE_DTMF_5, 1200))
-                        throw new IOException("播放失败");
+                case "louder":
+                case "headphone":
+                    boolean headphone = "headphone".equals(action);
+                    int volume = headphone ? 5 : ("quieter".equals(action) ? 10 : 15);
+                    result = playTone(headphone, volume);
                     break;
                 case "record":
                     show("拾音器检测\n请对着麦克风说话");
@@ -213,6 +208,41 @@ public final class Fixture extends Activity {
         }
     }
 
+    private int playTone(boolean headphone, int volume) throws IOException {
+        releaseTone();
+        int stream = AudioManager.STREAM_MUSIC;
+        originalVolume = audio.getStreamVolume(stream);
+        try {
+            audio.setStreamVolume(stream, volume, 0);
+            int actual = audio.getStreamVolume(stream);
+            show((headphone ? "耳机检测  " : "喇叭检测  ") + actual + " / " + audio.getStreamMaxVolume(stream));
+            if (!headphone && actual != volume) {
+                releaseTone();
+                return actual;
+            }
+            int duration = headphone ? 1800 : 1200;
+            tone = new ToneGenerator(stream, 85);
+            if (!tone.startTone(ToneGenerator.TONE_DTMF_5, duration))
+                throw new IOException("播放失败");
+            handler.postDelayed(stopTone, duration);
+            return actual;
+        } catch (IOException | RuntimeException e) {
+            releaseTone();
+            throw e;
+        }
+    }
+
+    private void releaseTone() {
+        handler.removeCallbacks(stopTone);
+        if (tone != null) {
+            tone.release();
+            tone = null;
+        }
+        if (originalVolume >= 0)
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, originalVolume, 0);
+        originalVolume = -1;
+    }
+
     // Legacy managed Wi-Fi APIs are supported for targetSdk 28 on the factory image.
     @SuppressWarnings("deprecation")
     private void connect(JSONObject network) throws Exception {
@@ -245,11 +275,10 @@ public final class Fixture extends Activity {
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         endStress();
-        if (tone != null) tone.release();
+        releaseTone();
         if (player != null) player.release();
         if (recorder != null) recorder.release();
         clip.delete();
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, originalVolume, 0);
         super.onDestroy();
     }
 

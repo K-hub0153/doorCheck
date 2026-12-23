@@ -17,8 +17,9 @@ printer:
   protocol: auto          # auto / zpl / tspl
 # 主控同款接口，独立于 MES。失败的批次自动留存补传。
 data_url: http://ishop-oqa.weidian.com/checkData/addBatch
-# 凯木金 MES 配置。界面只控制是否上传，账号和工站由管理员维护。
+# 两个工序共用上传开关，可在凯木金 MES 配置中编辑当前环境的连接和工站信息。
 mes:
+  upload: false
   environment: production
   test:
     base_url: http://sys.cmk.world:8089/test

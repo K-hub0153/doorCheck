@@ -94,6 +94,7 @@ class ScreenTests(unittest.TestCase):
             settings = QSettings(str(Path(tmp) / 'test.ini'), QSettings.IniFormat)
             with patch('src.pos_check.gui.main_window.QSettings', return_value=settings):
                 window = PosWindow()
+                window.cfg['mes']['upload'] = False
                 window.show()
                 app.processEvents()
                 self.assertFalse(window.screen_mode.isVisible())

@@ -1,4 +1,4 @@
-"""Kaimujin MES client used after a printed POS label is accepted."""
+"""Kaimujin MES client for functional and post-pressure screen stations."""
 import json
 import time
 
@@ -120,8 +120,8 @@ class Mes:
                 time.sleep(1)
 
     def submit(self, report):
-        if not report.passed or report.station != 'functional':
-            raise ValueError('只允许提交功能测试完整 PASS 的结果')
+        if report.station not in ('functional', 'screen') or not report.passed:
+            raise ValueError('只允许提交功能或保压后屏幕工序完整 PASS 的结果')
         # 旧工位缺少测试条码时仅阻止 MES 上报，不能回退到真实 SN。
         if self.environment == 'test':
             if not isinstance(self.pcb_seq, str) or not self.pcb_seq.strip():

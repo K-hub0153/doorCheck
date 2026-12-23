@@ -36,9 +36,7 @@ def print_and_record(store, report, serial, printer_config, connection, session)
 
 
 def submit_mes(store, client, report):
-    # Printing has already verified the device and accepted the label.  MES is
-    # an independent network operation, so a transient ADB change must not
-    # prevent the just-printed record from being reported.
+    # Both stations have verified the SN before releasing their saved snapshot.
     store.mark_mes(report, '提交中')
     logger.info('POS 凯木金 MES 开始上报 sn=%s', report.sn)
     try:

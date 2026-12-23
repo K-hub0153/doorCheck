@@ -19,6 +19,31 @@ STATUS = f'/sdcard/Android/data/{PACKAGE}/files/status.json'
 DEBUG = 'com.weidian.retail/.business.debug.DebugActivity'
 WINDOWS = sys.platform == 'win32'
 
+# Only whole SCSI disks with a USB ancestor qualify. Read kernel metadata,
+# independent of the partition format, mount state and negotiated USB speed.
+USB_DISKS = """
+for disk in /sys/block/sd*; do
+    [ -e "$disk" ] || continue
+    path=$(readlink -f "$disk") || continue
+    size=$(cat "$disk/size") || continue
+    echo "$path $size"
+done
+"""
+
+
+def usb_storage_ports(output):
+    ports = {}
+    for line in output.splitlines():
+        match = re.search(r'/usb\d+/.*?/(\d+-\d+(?:\.\d+)*):\d+\.\d+/.*/block/sd[a-z]+ (\d+)$', line)
+        if not match or not int(match[2]):
+            continue
+        # The POS has a built-in hub (e.g. 1-1). Count its ports once even
+        # when an external hub or multi-LUN reader exposes several disks.
+        port = '.'.join(match[1].split('.')[:2])
+        # sysfs reports the disk size in 512-byte sectors.
+        ports[port] = f'{int(match[2]) * 512 / 1024 ** 3:.1f} GiB'
+    return ports
+
 
 def adb(*args, stdin=None, timeout=15):
     operation = str(args[2] if len(args) > 2 and args[0] == '-s' else args[0]) if args else 'adb'
@@ -177,6 +202,9 @@ class Device:
 
     def sn(self):
         return serial_from_cpuinfo(self.shell('cat', '/proc/cpuinfo'))
+
+    def usb_ports(self):
+        return usb_storage_ports(self.run('shell', USB_DISKS))
 
     def activity(self):
         return self.run('shell', 'dumpsys activity activities | grep -E "ResumedActivity|mLockTaskModeState"')
