@@ -33,8 +33,9 @@ def agent_bundle():
             entry.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(entry, data)
         write('__main__.py', 'from src.master_aging.device_agent.supervisor import main\nmain()\n')
-        for namespace in ('src', 'src/master_aging'):
+        for namespace in ('src', 'src/master_aging', 'src/utils'):
             write(namespace + '/__init__.py', '')
+        write('src/utils/battery_check.py', (root.parent / 'utils/battery_check.py').read_bytes())
         for folder in ('domain', 'device_agent'):
             for path in sorted((root / folder).glob('*.py')):
                 write('src/master_aging/' + folder + '/' + path.name, path.read_bytes())

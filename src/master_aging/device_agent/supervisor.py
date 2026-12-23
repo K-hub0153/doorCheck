@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 
+from src.utils import battery_check
 from ..domain.models import conclusion, config_digest, utc_now, STORAGE_KEYS, storage_configs
 from ..domain.execution_log import format_record
 from ..domain.diagnostics import lte_scope, monitor_reason
@@ -88,6 +89,23 @@ def ddr_allocation(memory, config):
     return {'bytes': allocation, 'available_bytes': available, 'reserve_bytes': reserve}
 
 
+def checked_battery_sample(bus, phase, protection, emit):
+    """预检和运行期使用相同的快速复测，已有保护越限不等待复测。"""
+    def needs_recheck(sample):
+        return (sample.get('valid') and battery_check.is_fault(sample.get('raw', {}).get('status'))
+                and not battery_violations(sample, phase, protection))
+
+    def retry(sample, reason):
+        if emit:
+            emit('event', {'item': 'battery', 'stage': 'sample_retry', 'reason': reason, 'battery': sample})
+
+    sample, fault = battery_check.check_battery(
+        lambda: collectors.battery_sample(bus), needs_recheck, retry)
+    if fault:
+        return dict(sample, status_fault=battery_check.fault_reason(sample.get('raw', {}).get('status')))
+    return sample
+
+
 def battery_violations(sample, phase, protection):
     # 即使部分寄存器缺失，已读到的越限值也须立即触发保护。
     current, voltage, temperature = sample.get('current_ma'), sample.get('voltage_mv'), sample.get('temperature_c')
@@ -97,6 +115,8 @@ def battery_violations(sample, phase, protection):
     max_current = protection.get('battery_max_abs_current_ma')
     min_soc = protection.get('discharge_min_soc_pct')
     violations = []
+    if sample.get('status_fault'):
+        violations.append(sample['status_fault'])
     if limits is not None and temperature is not None and not limits[0] <= temperature <= limits[1]:
         violations.append('温度 %.1f ℃，允许 %.1f～%.1f ℃' % (temperature, *limits))
     if minimum is not None and voltage is not None and voltage < minimum:
@@ -187,7 +207,8 @@ def preflight(plan, expected, emit=None, current_run_id=None):
         limit = int(items['battery']['max_read_failures'])
         phase = 'charge' if items['battery']['charge_duration_min'] else 'discharge'
         for attempt in range(1, limit + 1):
-            initial = info['battery_initial'] = collectors.battery_sample(info['battery_bus'])
+            initial = info['battery_initial'] = checked_battery_sample(
+                info['battery_bus'], phase, plan.get('protection', {}), emit)
             violations = battery_violations(initial, phase, plan.get('protection', {}))
             if violations:
                 raise ValueError('电池预检保护：' + '；'.join(violations))
@@ -196,7 +217,7 @@ def preflight(plan, expected, emit=None, current_run_id=None):
                     emit('event', {'item': 'battery', 'stage': 'sample_recovered', 'reason': '电池预检读取恢复'})
                 break
             detail = '；'.join('%s: %s' % pair for pair in initial.get('errors', {}).items())
-            reason = '电池必读寄存器读取失败: ' + (detail or '温度/电压/电流/SOC 数据缺失')
+            reason = '电池必读寄存器读取失败: ' + (detail or '温度/电压/电流/SOC/状态数据缺失')
             if attempt == limit:
                 raise ValueError(reason)
             if emit:
@@ -827,7 +848,10 @@ class Supervisor:
         violations = battery_violations(sample, b['phase'], protection)
         if violations:
             item['failure_sample'] = sample
-            self.safety_reason = '电池%s保护: %s；请接回适配器' % (phase_label, '；'.join(violations))
+            if sample.get('status_fault'):
+                self.safety_reason = sample['status_fault'] + '，已触发保护停止，请检查电池'
+            else:
+                self.safety_reason = '电池%s保护: %s；请接回适配器' % (phase_label, '；'.join(violations))
             return
         if not sample['valid']:
             b['failures'] += 1
@@ -932,7 +956,8 @@ class Supervisor:
             raise RuntimeError('内核环形日志缺段，证据不足（%s）: %s' % (
                 detail.get('source', 'unknown'), json.dumps(detail.get('gap'), ensure_ascii=False)))
         if self.plan['items']['battery']['enabled']:
-            data['battery'] = collectors.battery_sample(self.info['battery_bus'])
+            data['battery'] = checked_battery_sample(
+                self.info['battery_bus'], self.battery['phase'], self.plan.get('protection', {}), self.emit)
             if self.stop_requested.is_set():
                 return
             self.battery_tick(data['battery'], time.monotonic())

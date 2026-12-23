@@ -15,6 +15,7 @@ from src.master_control.core import poe_net
 from src.master_control.core import usb_link
 from src.master_control.core import disk_info
 from src.master_control.core import battery_profile
+from src.utils import battery_check
 from src.master_control.utils.logger import logger
 from src.master_control.utils.config import config
 from src.master_control.utils.mac_allocator import MACAllocator
@@ -1529,7 +1530,7 @@ class DeviceTester:
     def test_battery(self) -> TestResult:
         """电池检测：i2cget 读取电量计寄存器
 
-        判定标准：默认能读出全部必读数据即通过，任一必读寄存器读失败则失败。
+        判定标准：必读数据完整，且未出现连续复测仍未恢复的 0x48C0。
 
         检测结果展示字段（顺序固定）：
             电池厂商、充电状态、绝对电量、相对电量、温度(℃)、电池电压、额定容量、当前容量、电流
@@ -1549,7 +1550,14 @@ class DeviceTester:
                 result.set_passed("电池检测跳过", f"{self.chip_config.chip_model} 芯片电池检测默认通过")
                 return result
 
-            readings, errors, optional_readings = self._read_battery_registers()
+            def needs_recheck(sample):
+                values, failures, _ = sample
+                return not failures and battery_check.is_fault(values.get('status'))
+
+            sample, fault = battery_check.check_battery(
+                self._read_battery_registers, needs_recheck,
+                lambda _, reason: logger.warning(f"[{self.sn}] {reason}"))
+            readings, errors, optional_readings = sample
 
             if errors:
                 detail = "\n".join(errors.values())
@@ -1617,6 +1625,12 @@ class DeviceTester:
             detail_lines.insert(0, f"电池厂商: {manufacturer}" if manufacturer
                                 else f"电池厂商: 未读到 ({manufacturer_error})")
             detail = "\n".join(detail_lines)
+
+            if fault:
+                reason = battery_check.fault_reason(readings['status'])
+                result.set_failed(reason, reason + "\n" + detail)
+                logger.warning(f"[{self.sn}] 电池检测失败: {reason}\n{detail}")
+                return result
 
             result.set_passed(message, detail)
             logger.info(f"[{self.sn}] 电池检测通过: {message}")
@@ -1824,6 +1838,7 @@ class DeviceTester:
             self.results.usb = self.test_usb3()
             self.results.poe = self.test_poe_ports()
             self.results.disk = self.test_disk()
+            self.results.battery = self.test_battery()
             self.results.lte_4g = self.test_4g()
             self.results.wifi = self.test_wifi()
             self.results.bluetooth = self.test_bluetooth()

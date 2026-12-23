@@ -133,7 +133,8 @@ def battery_sample(bus):
             raw[key] = int(value, 16)
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             errors[key] = str(exc)
-    required = ('temperature', 'voltage', 'current', 'soc')
+    # 状态读取失败不能视为 0x48C0 已恢复，沿用必读项的重试上限。
+    required = ('temperature', 'voltage', 'current', 'soc', 'status')
     current = raw.get('current')
     if current is not None and current >= 32768:
         current -= 65536

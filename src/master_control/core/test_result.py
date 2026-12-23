@@ -53,7 +53,7 @@ class DeviceTestResults:
     battery: TestResult = field(default_factory=TestResult)  # 电池检测
 
     def get_overall_status(self) -> TestStatus:
-        results = [self.poe, self.usb, self.disk, self.lte_4g]
+        results = [self.poe, self.usb, self.disk, self.lte_4g, self.battery]
 
         if any(r.status == TestStatus.FAILED for r in results):
             return TestStatus.FAILED
