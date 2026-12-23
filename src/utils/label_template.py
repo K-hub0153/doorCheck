@@ -102,6 +102,24 @@ def render_qrcode(data: str, size: int, error_correction: str) -> Image.Image:
     return image
 
 
+def _draw_dc_rating(draw, x, y, content, font):
+    """方正兰亭圆简体缺少 ⎓ 字形，按字号绘制上实下虚的直流标志。"""
+    voltage, current = content.split('⎓', 1)
+    draw.text((x, y), voltage, font=font, fill=0)
+    em = font.size
+    left = x + round(font.getlength(voltage) + 0.29 * em)
+    width = round(0.86 * em)
+    weight = max(1, round(0.075 * em))
+    top = y + round(0.46 * em)
+    bottom = y + round(0.65 * em)
+    draw.line((left, top, left + width - 1, top), fill=0, width=weight)
+    for i in range(3):
+        start = left + round(width * i * 0.36)
+        end = left + round(width * (i * 0.36 + 0.28)) - 1
+        draw.line((start, bottom, end, bottom), fill=0, width=weight)
+    draw.text((left + width + round(0.29 * em), y), current, font=font, fill=0)
+
+
 def render_template(template: dict, dpi: int, paper_width: float,
                     paper_height: float, sn: str, capacity: str = '') -> Image.Image:
     """底图开关只影响底图；固定文字、动态字段与二维码始终渲染。"""
@@ -149,9 +167,19 @@ def render_template(template: dict, dpi: int, paper_width: float,
                   else scaled(field.get('bold_width', 1 if field.get('bold') else 0)))
         anchor = {'center': 'mt', 'right': 'rt'}.get(field.get('align'))
         font = ImageFont.truetype(font_path, max(1, font_size))
+        if 'max_width' in field:
+            # 较长的 SN 只缩小本行，防止末尾字符进入二维码留白。
+            limit = scaled(field['max_width'], 1)
+            while font.size > 1 and font.getlength(content) > limit:
+                font = font.font_variant(size=font.size - 1)
+            y += (font_size - font.size) // 2
         # 按实际 DPI 单次绘制完整字形，不放大缩小文字，避免插值产生边缘杂点。
         mask = Image.new('L', content_size, 255)
-        ImageDraw.Draw(mask).text((x, y), content, font=font, fill=0, anchor=anchor)
+        draw = ImageDraw.Draw(mask)
+        if '⎓' in content and anchor is None:
+            _draw_dc_rating(draw, x, y, content, font)
+        else:
+            draw.text((x, y), content, font=font, fill=0, anchor=anchor)
         threshold = int(field.get('text_threshold', template.get('threshold', 160)))
         mask = mask.point(lambda value: 255 if value >= threshold else 0)
         if stroke > 0:

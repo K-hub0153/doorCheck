@@ -255,6 +255,7 @@ class MainWindow(QMainWindow):
         self.history.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.history.setSelectionMode(QAbstractItemView.SingleSelection)
         self.history.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.history.cellDoubleClicked.connect(lambda *_: self.open_report())
         self.history.setAlternatingRowColors(True)
         self.history.verticalHeader().hide()
         self.history.verticalHeader().setDefaultSectionSize(38)
@@ -1321,27 +1322,44 @@ class MainWindow(QMainWindow):
             counts[key] = counts.get(key, 0) + 1
         self.statistics.setText('总计 %s · %s' % (len(rows), ' · '.join('%s %s' % item for item in counts.items())))
         self.history.setRowCount(len(rows))
+        current = 0
         for index, row in enumerate(rows):
             values = [china_time(row['created_at']), row['sn'], row['ip'], row['state'], row['result'] or '', row['run_id'], run_account(row) or 'None']
             for col, value in enumerate(values):
                 item = QTableWidgetItem(str(STATES.get(value, value) or '') if col == 3 else str(value or ''))
+                if col == 5:
+                    batch_id = row.get('batch_id')
+                    if batch_id:
+                        item.setData(Qt.UserRole, batch_id)
+                        item.setToolTip('批次 ' + batch_id)
                 if col in (3, 4):
                     item.setForeground(QColor(status_color(value)))
                 self.history.setItem(index, col, item)
             if row['run_id'] == selected_id:
-                self.history.selectRow(index)
+                current = index
+        if rows:
+            self.history.setCurrentCell(current, 0)
+
+    def _history_item(self):
+        item = self.history.item(self.history.currentRow(), 5)
+        if item is None:
+            raise ValueError('请先选择一条历史记录')
+        return item
 
     def history_id(self):
-        row = self.history.currentRow()
-        if row < 0:
-            raise ValueError('请先选择一条历史记录')
-        return self.history.item(row, 5).text()
+        return self._history_item().text()
 
     def open_report(self):
         try:
-            QDesktopServices.openUrl(QUrl(self.report_server.url('run', self.history_id())))
+            self._open_report_url('run', self.history_id())
         except Exception as exc:
             self.error(exc)
+
+    def _open_report_url(self, kind, identity):
+        url = QUrl(self.report_server.url(kind, identity))
+        if not QDesktopServices.openUrl(url):
+            raise RuntimeError('无法打开报告，请检查系统默认浏览器设置。')
+        self.statusBar().showMessage('正在浏览器中打开报告，请保持老化工具运行。', 6000)
 
     def open_current_log(self):
         try:
@@ -1371,12 +1389,10 @@ class MainWindow(QMainWindow):
 
     def open_batch(self):
         try:
-            run_id = self.history_id()
-            def opened(row):
-                if not row:
-                    raise ValueError('运行不存在，请刷新历史记录')
-                QDesktopServices.openUrl(QUrl(self.report_server.url('batch', row['batch_id'])))
-            self.job(lambda: self.repository.get(run_id), opened)
+            batch_id = self._history_item().data(Qt.UserRole)
+            if not batch_id:
+                raise ValueError('该记录缺少批次编号，请刷新历史记录')
+            self._open_report_url('batch', batch_id)
         except Exception as exc:
             self.error(exc)
 

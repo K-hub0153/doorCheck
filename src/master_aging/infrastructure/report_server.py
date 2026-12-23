@@ -1,13 +1,18 @@
 """浏览器查看入口：仅绑定回环地址，使用随机会话路径，不生成报告文件。"""
 import json
+import logging
+import re
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
 
 from .report import render_report, render_batch, execution_log, render_metrics
 from .repository import StorageUnavailable
 from .report_view import report_run
+
+logger = logging.getLogger('master_aging')
 
 
 class ReportServer:
@@ -32,6 +37,7 @@ class ReportServer:
                 if len(parts) < 4 or not secrets.compare_digest(parts[0], owner.token):
                     self.send_error(404)
                     return
+                started = time.monotonic()
                 try:
                     content, content_type, download = owner.content(parts[1:], token=parts[0])
                     if isinstance(content, str):
@@ -48,13 +54,17 @@ class ReportServer:
                     self.end_headers()
                     if not head:
                         self.wfile.write(content)
+                    logger.info('老化报告读取完成 kind=%s id=%s bytes=%d seconds=%.2f',
+                                parts[1], parts[2], len(content), time.monotonic() - started)
                 except ValueError:
                     self.send_error(404, 'Report or attachment not found')
                 except StorageUnavailable:
+                    logger.exception('老化报告数据读取失败 kind=%s id=%s', parts[1], parts[2])
                     self.send_error(503, 'Storage unavailable')
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 except Exception:
+                    logger.exception('老化报告生成失败 kind=%s id=%s', parts[1], parts[2])
                     self.send_error(500, 'Unable to render report')
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -88,14 +98,20 @@ class ReportServer:
         kind, identity, *resource = parts
         identity = unquote(identity)
         name = '/'.join(resource)
-        if kind == 'batch' and name == 'report.html':
-            return render_batch(repository, identity), 'text/html; charset=utf-8', None
+        if kind == 'batch':
+            if name == 'report.html':
+                return render_batch(repository, identity), 'text/html; charset=utf-8', None
+            group = re.fullmatch(r'curves-([1-9][0-9]{0,5})\.html', name)
+            if group:
+                html = render_batch(repository, identity, curve_page=int(group[1]))
+                return html, 'text/html; charset=utf-8', None
+            raise ValueError('未知批次报告')
         if kind != 'run':
             raise ValueError('未知报告')
-        row = report_run(repository, identity)
-        identity = row['run_id']
         if name == 'report.html':
             return render_report(repository, identity), 'text/html; charset=utf-8', None
+        row = report_run(repository, identity)
+        identity = row['run_id']
         if name == 'execution.log':
             return execution_log(repository, identity), 'text/plain; charset=utf-8', None
         if name == 'controller.log':

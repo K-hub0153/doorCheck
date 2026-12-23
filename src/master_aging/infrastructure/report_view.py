@@ -38,7 +38,10 @@ def report_run(repository, run_id):
 
 
 def report_rows(repository, batch_id=None):
-    rows = repository.runs()
+    rows = repository.runs(batch_id=batch_id) if batch_id else repository.runs()
+    # 仅预检失败的运行可能由其他批次的重试替代。
+    if batch_id and any(row['state'] == row['result'] == 'BLOCKED' for row in rows):
+        rows = repository.runs()
     replacements = replacement_map(rows)
     visible, seen = [], set()
     for row in rows:

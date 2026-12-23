@@ -2,7 +2,7 @@
 import subprocess
 import sys
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from src.utils.config import get_resource_path
 from src.utils.label_template import (apply_print_transform, load_product_template,
@@ -51,9 +51,12 @@ def _render_label(sn, printer_config):
         x = (image.width - round(design_width * dpi / 25.4)) // 2 + round(mark['x'] * ratio)
         y = (image.height - round(design_height * dpi / 25.4)) // 2 + round(mark['y'] * ratio)
         with Image.open(get_resource_path(mark['image'])) as source:
+            symbol = source.convert('L')
+            if mark.get('trim_white'):
+                symbol = symbol.crop(ImageOps.invert(symbol).getbbox())
             w = round(mark['width'] * ratio)
-            h = round(w * source.height / source.width)
-            symbol = source.convert('L').resize((w, h), Image.Resampling.LANCZOS)
+            h = round(mark['height'] * ratio) if 'height' in mark else round(w * symbol.height / symbol.width)
+            symbol = symbol.resize((w, h), Image.Resampling.LANCZOS)
             image.paste(symbol.point(lambda v: 255 if v >= template.get('threshold', 160) else 0,
                                      mode='1'), (x, y))
     image = apply_print_transform(image, dpi, output)

@@ -360,34 +360,70 @@ def render_report(repository, run_id, *, archived_row=None, records=None):
     return document('老化报告 ' + row['sn'], body)
 
 
-@serialized
-def render_batch(repository, batch_id, *, archived_rows=None):
-    rows = archived_rows or report_rows(repository, batch_id=batch_id)
-    if not rows:
-        raise ValueError('批次不存在')
-    # 本地归档按设备读取并压缩绘图点，避免数百万条采样同时驻留内存。
-    local = getattr(repository, 'local', False)
-    all_records = None
-    body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p><table><tr><th>SN</th><th>IP</th><th>质检账号</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
-    totals = {}
-    batch_curves = {label: [] for label in CURVE_LABELS}
-    if not local:
-        all_records = repository.records_for_runs([r['run_id'] for r in rows], kind='metric')
+# 长时间老化每台可有近万条采样。限制对比组大小，避免曲线查询占用单机报告的锁。
+CURVE_PAGE_SIZE = 4
+_BATCH_CURVE_LOCK = threading.Lock()
+
+
+def _batch_curves(repository, rows):
+    series = {label: [] for label in CURVE_LABELS}
     for row in rows:
-        snapshot = json.loads(row['snapshot'])
-        environment = snapshot.get('environment', {})
-        records = (all_records[row['run_id']] if all_records is not None
-                   else repository.records(row['run_id'], kind='metric'))
+        records = repository.records(row['run_id'], kind='metric')
         origin = records[0]['monotonic'] if records else 0
-        gap_limit = cloud_gap_limit(records, snapshot)
+        gap_limit = cloud_gap_limit(records, json.loads(row['snapshot']))
         for label, points in metric_curves(records).items():
             relative_points = [(x - origin, y) for x, y in points]
-            batch_curves[label].append((row['sn'], chart_segments(relative_points, gap_limit), None))
+            series[label].append((row['sn'], chart_segments(relative_points, gap_limit), None))
+    return ('<p>横轴为各设备自首次采样起经过的分钟数，颜色区分设备。缺失采样不连线。</p>'
+            + ''.join(comparison_chart(label, lines) for label, lines in series.items()))
+
+
+def render_batch(repository, batch_id, *, archived_rows=None, curve_page=None):
+    rows = archived_rows if archived_rows is not None else report_rows(repository, batch_id=batch_id)
+    if not rows:
+        raise ValueError('批次不存在')
+    # 本地 ZIP 需要内嵌全部曲线，在线大批次只在点击组号后读取对应采样。
+    paged = archived_rows is None and len(rows) > CURVE_PAGE_SIZE
+    pages = (len(rows) + CURVE_PAGE_SIZE - 1) // CURVE_PAGE_SIZE
+    if curve_page is not None and not 1 <= curve_page <= pages:
+        raise ValueError('曲线分组不存在')
+    if curve_page is not None:
+        start = (curve_page - 1) * CURVE_PAGE_SIZE
+        group = rows[start:start + CURVE_PAGE_SIZE]
+        body = '<h1>批次采样曲线</h1><p>批次：' + text(batch_id) + '</p>'
+        body += '<p><a href="report.html">返回全部设备</a> · 第 %s / %s 组' % (curve_page, pages)
+        if curve_page > 1:
+            body += ' · <a href="curves-%d.html">上一组</a>' % (curve_page - 1)
+        if curve_page < pages:
+            body += ' · <a href="curves-%d.html">下一组</a>' % (curve_page + 1)
+        with _BATCH_CURVE_LOCK:
+            body += '</p>' + _batch_curves(repository, group)
+        return document('批次采样曲线', body)
+
+    totals = {}
+    for row in rows:
         result = row['result'] or 'INCOMPLETE'
         totals[result] = totals.get(result, 0) + 1
+    body = '<h1>主控老化批次报告</h1><p>批次：' + text(batch_id) + '</p>'
+    body += '<p>共 %s 台 · ' % len(rows) + ' · '.join(
+        '%s %s' % (text(result), count) for result, count in totals.items()) + '</p>'
+    if paged:
+        body += '<p>点击“逐设备报告”查看单机详情，点击组号对比同组设备的采样曲线。</p>'
+    body += '<table><tr><th>SN</th><th>IP</th><th>质检账号</th><th>老化柜编号</th><th>状态</th><th>结论</th><th>报告</th></tr>'
+    for index, row in enumerate(rows):
+        environment = json.loads(row['snapshot']).get('environment') or {}
+        result = row['result'] or 'INCOMPLETE'
         relative = '../../run/' + row['run_id'] + '/report.html'
-        body += '<tr><td>' + text(row['sn']) + '</td><td>' + text(row['ip']) + '</td><td>' + text(run_account(row) or 'None') + '</td><td>' + text(environment.get('cabinet_id', environment.get('chamber_id'))) + '</td><td>' + text(row['state']) + '</td><td class="' + text(result) + '">' + text(result) + '</td><td><a href="' + text(relative) + '">逐设备报告</a></td></tr>'
-    body += '</table><p>' + text(json.dumps(totals, ensure_ascii=False)) + '</p>'
-    body += '<h2>本批采样曲线汇总</h2><p>横轴为各设备自首次采样起经过的分钟数，颜色区分设备。同一指标共用坐标轴；缺失采样不连线。可直接打印或保存为 PDF 用于汇报。</p>'
-    body += ''.join(comparison_chart(label, series) for label, series in batch_curves.items())
+        cabinet = environment.get('cabinet_id', environment.get('chamber_id'))
+        body += ('<tr><td>' + text(row['sn']) + '</td><td>' + text(row['ip'])
+                 + '</td><td>' + text(run_account(row) or 'None') + '</td><td>' + text(cabinet)
+                 + '</td><td>' + text(row['state']) + '</td><td class="' + text(result) + '">'
+                 + text(result) + '</td><td><a href="' + text(relative) + '">逐设备报告</a>')
+        if paged:
+            page = index // CURVE_PAGE_SIZE + 1
+            body += ' · <a href="curves-%d.html">曲线第 %d 组</a>' % (page, page)
+        body += '</td></tr>'
+    body += '</table>'
+    if not paged:
+        body += '<h2>本批采样曲线汇总</h2>' + _batch_curves(repository, rows)
     return document('批次报告', body)
