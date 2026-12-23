@@ -1,6 +1,7 @@
 """本地老化批次归档与显式上传。只使用本机仓储登记的压缩包。"""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
