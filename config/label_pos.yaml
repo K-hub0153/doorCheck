@@ -24,7 +24,7 @@ fields:
     x: 27
     line: 0
   - type: text
-    value: 型号：V3.0（10.1英寸）
+    value: 型号：POSV3.0（2.0）
     x: 27
     line: 1
   - type: date
