@@ -12,7 +12,7 @@ STATIONS = {'functional': '功能测试', 'screen': '保压后屏幕测试'}
 SCREEN_COLORS = ('红色', '橙色', '黄色', '绿色', '蓝色', '靛色', '紫色', '白色', '黑色')
 COMMON = {'SN': '设备识别', 'MODE': '霸屏与生产模式'}
 TESTS = {
-    'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'USB': 'USB 接口（2 个）',
+    'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'USB': 'USB 接口',
                    'SPEAKER': '喇叭与音量', 'MIC': '录音与回放', 'HEADPHONE': '3.5 mm 耳机接口',
                    'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格'},
     'screen': {**COMMON, 'SCREEN': '烤鸡与屏幕检查', 'SCAN': '机身标签核对'},
