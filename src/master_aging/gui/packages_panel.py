@@ -22,7 +22,7 @@ class PackagesPanel(QWidget):
         self.next_check = 0
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
-        note = QLabel('每批设备全部结束后自动生成 ZIP。仅点击上传后，压缩包和本批历史才会同步到云端。')
+        note = QLabel('每批结束后自动生成本地 ZIP。同步时只上传报告数据，原始日志、设备附件和 ZIP 留在本机。')
         note.setObjectName('planSummary')
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -34,7 +34,7 @@ class PackagesPanel(QWidget):
         self.choose = window.button('更改目录', self.choose_path, path_row, 'secondary')
         layout.addLayout(path_row)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(['创建时间', '批次', '已结束', '日志齐全', '状态', '压缩包'])
+        self.table.setHorizontalHeaderLabels(['创建时间', '批次', '已结束', '采样齐全', '状态', '本地压缩包'])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -56,7 +56,7 @@ class PackagesPanel(QWidget):
         buttons.addWidget(self.status, 1)
         window.button('打开目录', self.open_folder, buttons, 'secondary')
         self.rebuild = window.button('重新生成', self.build, buttons, 'secondary')
-        self.upload = window.button('上传至云端', self.send, buttons)
+        self.upload = window.button('同步报告至云端', self.send, buttons)
         layout.addLayout(buttons)
 
     def bind(self, repository):
@@ -133,7 +133,7 @@ class PackagesPanel(QWidget):
                     item = QTableWidgetItem(value)
                     if col < 5:
                         item.setTextAlignment(Qt.AlignCenter)
-                    item.setToolTip([value, b['batch_id'], value, '日志未收齐可在历史记录恢复补采',
+                    item.setToolTip([value, b['batch_id'], value, '结构化采样未收齐可在历史记录恢复补采',
                                      china_time(b['uploaded_at']) or state, b['path'] or ''][col])
                     self.table.setItem(i, col, item)
             if rows:
@@ -153,9 +153,10 @@ class PackagesPanel(QWidget):
         row = self.selected()
         if not row:
             return
-        warning = '' if row['synced'] == row['total'] else '部分设备日志未收齐，建议先恢复补采。\n'
-        if QMessageBox.question(self, '上传本批数据',
-                warning + '确认将 %s 的批次 %s（%s 台）及完整日志上传到云端？上传后按云端权限查看。' %
+        warning = '' if row['synced'] == row['total'] else '部分设备结构化采样未收齐，建议先恢复补采。\n'
+        if QMessageBox.question(self, '同步本批报告',
+                warning + '确认将 %s 的批次 %s（%s 台）的运行结论、分项和采样指标摘要同步到云端？\n\n'
+                '本机完整日志、设备日志、日志附件和压缩包不会上传。' %
                 (self.packages.view.account, row['batch_id'][:8], row['total']),
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
             self.run(row, upload=True)
@@ -171,7 +172,7 @@ class PackagesPanel(QWidget):
         for index, batch in enumerate(self.rows):
             if batch['batch_id'] == batch_id:
                 self.table.item(index, 4).setText('上传中' if upload else '打包中')
-        self.status.setText('校验压缩包…' if upload else '正在生成本批报告和压缩包…')
+        self.status.setText('正在同步报告数据…' if upload else '正在生成本地报告和压缩包…')
         operation = self.packages.upload if upload else self.packages.build
 
         def finish(message):

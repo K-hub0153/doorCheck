@@ -1,8 +1,6 @@
 """本地老化批次归档与显式上传。只使用本机仓储登记的压缩包。"""
 import hashlib
-import io
 import json
-import os
 from pathlib import Path
 import tempfile
 import time
@@ -130,40 +128,12 @@ class Packages:
                     saved = json.loads(archive.read(prefix + 'run.json'))
                     if saved != row or run_account(saved) != self.view.account:
                         raise ValueError('压缩包中的运行已变更，请重新生成')
+                    # Only report records are imported. Raw and controller logs
+                    # remain on the local aging station.
                     upload_step('导入云端历史 %s / %s' % (index, len(rows)), progress, cloud.import_history,
-                                saved, json.loads(archive.read(prefix + 'records.json')),
-                                json.loads(archive.read(prefix + 'controller.json')), batch['revision'])
-            source.seek(0)
-            self._upload_zip(cloud, rows[0]['run_id'], batch, source, progress)
+                                saved, json.loads(archive.read(prefix + 'records.json')), [], batch['revision'])
         with self.store.connection() as db:
             db.execute('UPDATE master_aging_batch SET uploaded_at=? WHERE batch_id=? AND checksum=?',
                        (utc_now(), batch_id, batch['checksum']))
             if db.rowcount != 1:
                 raise ValueError('上传期间本机数据已更新，请上传新版压缩包')
-
-    @staticmethod
-    def _upload_zip(cloud, run_id, batch, source, progress):
-        # 复用已有附件表。每片独立提交，失败重试时跳过已提交且校验相同的片。
-        size = os.fstat(source.fileno()).st_size
-        part_size = 16 * 2**20
-        existing = {a['name']: a['sha256'] for a in
-                    upload_step('查询已上传分片', progress, cloud.artifacts, run_id)}
-        expected = {}
-        name = 'batch-r%s.zip' % batch['revision']
-        count = (size + part_size - 1) // part_size
-
-        def save_part(filename, data):
-            # 每次重试从分片起点读取，避免沿用失败连接消费过的流。
-            cloud.save_artifact(run_id, filename, io.BytesIO(data))
-
-        for index, data in enumerate(iter(lambda: source.read(part_size), b''), 1):
-            filename = name if size <= part_size else name + '.%05d' % index
-            expected[filename] = hashlib.sha256(data).hexdigest()
-            if existing.get(filename) != expected[filename]:
-                upload_step('上传压缩包分片 %s / %s' % (index, count), progress, save_part, filename, data)
-            if progress:
-                progress('上传压缩包 %d%%' % (100 * source.tell() / size))
-        stored = {a['name']: a['sha256'] for a in
-                  upload_step('校验云端压缩包', progress, cloud.artifacts, run_id)}
-        if any(stored.get(key) != value for key, value in expected.items()):
-            raise ValueError('云端压缩包分片缺失或校验不一致，请重试上传')

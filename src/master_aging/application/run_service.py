@@ -521,6 +521,36 @@ class RunService:
         if complete and not lost_status and not status.get('evidence_error') and not status.get('attachment_error'):
             self.repository.mark_synced(run_id)
 
+    def _shutdown_passed(self, transport, run_id, status):
+        """关机仅针对证据收尾后仍为 PASS 的设备，且每次运行只请求一次。"""
+        if status.get('state') != 'FINISHED' or status.get('result') != 'PASS':
+            return
+        if status.get('auto_shutdown'):
+            return
+        requested_at = utc_now()
+        status['auto_shutdown'] = {'state': 'REQUESTED', 'requested_at': requested_at}
+        try:
+            stored = self._store(run_id, status)
+            if isinstance(stored, dict):
+                saved = deepcopy(stored)
+                status.clear()
+                status.update(saved)
+        except Exception as exc:
+            # A failed status write must not turn a passing aging result into
+            # a reconnect/interruption result or prevent the power-off request.
+            status['auto_shutdown']['status_save_error'] = str(exc)
+            self.notify(run_id, status)
+        try:
+            transport.command(['sh', '-c',
+                'nohup shutdown -h now >/dev/null 2>&1 </dev/null &'], timeout=10)
+        except Exception as exc:
+            status['auto_shutdown'] = {'state': 'FAILED', 'requested_at': requested_at,
+                                       'error': str(exc)}
+            try:
+                self._store(run_id, status)
+            except Exception:
+                self.notify(run_id, status)
+
     def _run(self, run_id, device, plan, control, gate, recovering):
         transport = None
         status_failures = 0
@@ -694,10 +724,12 @@ class RunService:
                     terminal = status['state'] in ('FINISHED', 'BLOCKED')
                     if last_status.get('interruption') and last_status['state'] in ('FINISHED', 'BLOCKED'):
                         self._finish_evidence(transport, run_id, last_status)
+                        self._shutdown_passed(transport, run_id, last_status)
                         return
                     if not terminal and (rebooted or status.get('agent_alive') is False):
                         last_status = self._interrupted(run_id, last_status, status, plan, current_boot)
                         self._finish_evidence(transport, run_id, last_status)
+                        self._shutdown_passed(transport, run_id, last_status)
                         return
                     if status['state'] in ('MISSING', 'CORRUPT'):
                         raise RuntimeError('设备上未找到原运行或状态损坏，尚不能确认进程退出，不重复发起负载')
@@ -733,6 +765,7 @@ class RunService:
                     last_status = status
                     if last_status['state'] in ('FINISHED', 'BLOCKED'):
                         self._finish_evidence(transport, run_id, last_status)
+                        self._shutdown_passed(transport, run_id, last_status)
                         return
                     else:
                         # 运行状态先交给界面，日志补采较慢时不阻塞确认结果显示。
