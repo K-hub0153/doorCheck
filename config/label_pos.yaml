@@ -1,4 +1,4 @@
-# 微店24智能收银机。坐标按 203 DPI 标定，字号和行距单位为 pt。
+# 微店24收银机。坐标按 203 DPI 标定，字号和行距单位为 pt。
 paper_width: 50
 paper_height: 30
 design_dpi: 203
@@ -9,51 +9,42 @@ threshold: 160
 # 203/300 DPI 小字保留覆盖约四分之一像素的笔画，不影响底图和认证标志。
 low_dpi_text_threshold: 192
 font_size_pt: 5.75
-# PDF 描边总宽 0.15 pt，二值字形向两侧各扩展半个描边宽度。
-bold_width_pt: 0.075
-line_spacing_pt: 8.27
-text_origin_y: 81
-# 3C 标志有效尺寸 5 × 3.937 mm，位于二维码下方。
+bold_width_pt: 0
+line_spacing_pt: 9
+text_origin_y: 80
+# CCC 标志放在二维码下方，保留原标志尺寸。
 product_mark:
   image: config/pos_ccc.png
-  x: 312.5
-  y: 187
-  width: 39.96
-  height: 31.46
-  trim_white: true
+  x: 322
+  y: 197
+  width: 40
 fields:
   - type: text
-    value: 微店24智能收银机
-    x: 25.6
+    value: 微店24收银机
+    x: 27
     line: 0
   - type: text
-    value: 型号：POSV3.0（2.0）
-    x: 25.6
+    value: 型号：V3.0（10.1英寸）
+    x: 27
     line: 1
-  - type: text
-    value: 输入：12V⎓2A
-    x: 25.6
-    line: 2
-  - type: text
-    key: sn
-    label: 'SN：'
-    x: 25.6
-    line: 3
-    max_width: 222
   - type: date
     label: '生产日期：'
     format: '%Y/%m/%d'
-    x: 25.6
-    line: 4
+    x: 27
+    line: 2
   - type: text
     value: 北京口袋时尚科技有限公司
-    x: 25.6
-    line: 5
-    offset_y_pt: 0.75
-  # 二维码 12 × 12 mm。
+    x: 27
+    line: 3
+  - type: text
+    key: sn
+    label: 'SN：'
+    x: 27
+    line: 4
+    offset_y_pt: 3.25
   - type: qrcode
     key: sn
-    x: 265.7
-    y: 81.2
-    size: 95.91
+    x: 269
+    y: 85
+    size: 106.3
     error_correction: M
