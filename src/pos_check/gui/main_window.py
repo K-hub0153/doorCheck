@@ -73,6 +73,8 @@ class PosWindow(QMainWindow):
         self.disconnected = Event()
         self.probe = None
         self.refresh_pending = False
+        self.discovery_in_progress = False
+        self.batch_pending = False
         self.missed_probes = 0
         self.scan_error = ''
         self.monitor = QTimer(self)
@@ -239,8 +241,8 @@ class PosWindow(QMainWindow):
         self.prompt.setText('连接已失效，打印和 MES 上传已禁用。' + instruction)
         self.stop.setEnabled(False)
 
-    def configure_wifi(self):
-        serial = self.device.currentData()
+    def configure_wifi(self, serial=None):
+        serial = serial or self.device.currentData()
         if not serial or self.job:
             return False
         session = self.disconnected
@@ -328,12 +330,17 @@ class PosWindow(QMainWindow):
             self.selection_changed()
         self.connections.clear()
         self.monitor.stop()
+        self.discovery_in_progress = True
         self.state.setText('正在查找 POS 设备…')
         self.launch(Job(discover_devices), self.found)
 
     def found(self, job):
+        self.discovery_in_progress = False
         found, hint = job.result if not job.error else ({}, '')
         self.show_devices(found, job.error, hint)
+        if self.batch_pending:
+            self.batch_pending = False
+            QTimer.singleShot(0, self.batch_begin)
 
     def show_devices(self, found, error='', hint=''):
         self.scan_error = error
@@ -405,6 +412,12 @@ class PosWindow(QMainWindow):
         explicit acknowledgement before starting concurrent tests.
         """
         if self.job or self.refresh_pending:
+            if self.discovery_in_progress or self.refresh_pending:
+                self.batch_pending = True
+                self.prompt.setText('正在查找 POS 设备，设备列表完成后将打开批量测试。')
+            return
+        if not self.connections:
+            self.prompt.setText('未发现已授权并在线的 POS，请先刷新设备。')
             return
         serials = [serial for serial, connection in self.connections.items()
                    if connection.state == 'device']
@@ -412,7 +425,7 @@ class PosWindow(QMainWindow):
             self.prompt.setText('批量测试至少需要两台已授权并在线的 POS。')
             return
         if self.mode == 'functional' and not self.wifi_config['ssid'].strip():
-            if not self.configure_wifi():
+            if not self.configure_wifi(serials[0]):
                 return
         message = '将同时测试以下 POS：\n' + '\n'.join(serials)
         if QMessageBox.question(self, '开始批量测试', message,

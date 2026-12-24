@@ -6,7 +6,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from ..core.device import Device
 from ..core.flow import DeviceChanged, Flow, Report, Stopped
 from ..core.batch import BatchTestRunner
-from ..core.operations import print_and_record
+from ..core.operations import print_and_record, submit_mes
 from ..utils.mes import MesError
 from src.utils.logger import logger
 
@@ -149,12 +149,15 @@ class BatchPrintJob(Job):
 
     printed = pyqtSignal(str, str, str)
 
-    def __init__(self, reports, store, printer_config, connections, session):
+    def __init__(self, reports, store, printer_config, connections, session,
+                 mes_client=None, mes_enabled=False):
         self.reports = dict(reports)
         self.store = store
         self.printer_config = printer_config
         self.connections = connections
         self.session = session
+        self.mes_client = mes_client
+        self.mes_enabled = mes_enabled
         super().__init__(self.execute)
 
     def execute(self):
@@ -176,6 +179,47 @@ class BatchPrintJob(Job):
                 self.printed.emit(serial, 'FAIL', detail)
             else:
                 detail = f'标签已发送 · SN {report.sn}'
+                status = 'PASS'
+                if self.mes_enabled and self.mes_client:
+                    try:
+                        submit_mes(self.store, self.mes_client, report)
+                        detail += ' · MES 上报成功'
+                    except Exception as exc:
+                        status = 'MES_FAIL'
+                        detail += f' · MES 上报失败：{str(exc) or "执行失败"}'
+                        logger.error('POS 批量凯木金 MES 上报失败 serial=%s detail=%s',
+                                     serial, exc, exc_info=True)
+                results[serial] = (status, detail)
+                self.printed.emit(serial, status, detail)
+        return results
+
+
+class BatchMesJob(Job):
+    """Submit completed screen-station reports independently to MES."""
+
+    submitted = pyqtSignal(str, str, str)
+
+    def __init__(self, reports, store, mes_client):
+        self.reports = dict(reports)
+        self.store = store
+        self.mes_client = mes_client
+        super().__init__(self.execute)
+
+    def execute(self):
+        results = {}
+        for serial, report in self.reports.items():
+            if not report.passed:
+                continue
+            try:
+                submit_mes(self.store, self.mes_client, report)
+            except Exception as exc:
+                detail = str(exc) or '执行失败'
+                results[serial] = ('FAIL', detail)
+                logger.error('POS 批量凯木金 MES 上报失败 serial=%s detail=%s', serial, detail,
+                             exc_info=True)
+                self.submitted.emit(serial, 'FAIL', detail)
+            else:
+                detail = f'MES 上报成功 · SN {report.sn}'
                 results[serial] = ('PASS', detail)
-                self.printed.emit(serial, 'PASS', detail)
+                self.submitted.emit(serial, 'PASS', detail)
         return results

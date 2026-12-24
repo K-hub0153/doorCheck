@@ -70,12 +70,23 @@ class Flow:
             if key != 'EXIT':
                 self.ui.pause(0)
             detail = test()
-            self.ui.pause(0)
+            # EXIT has already restored the device and removed the fixture.
+            # Do not let a previously requested stop turn a successful cleanup
+            # into a misleading "operator stopped" result.
+            if key != 'EXIT':
+                self.ui.pause(0)
             result = 'PASS'
         except (Stopped, DeviceChanged) as exc:
             self.stopped = True
             detail = str(exc)
             logger.warning('POS 测试中断 serial=%s item=%s detail=%s', self.report.serial, key, detail)
+        except (RuntimeError, ValueError, OSError) as exc:
+            # Device/environment checks report a normal item-level failure.
+            # Keep the detail in the report without producing a misleading
+            # traceback for an operator-actionable condition.
+            detail = str(exc) or '执行失败'
+            logger.warning('POS 测试项未通过 serial=%s item=%s detail=%s',
+                           self.report.serial, key, detail)
         except Exception as exc:
             detail = str(exc) or '执行失败'
             logger.error('POS 测试失败 serial=%s item=%s detail=%s', self.report.serial, key, detail,
