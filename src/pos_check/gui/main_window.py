@@ -24,6 +24,7 @@ from .mes_config_dialog import MesConfigDialog
 from .printer_config_dialog import PosPrinterDialog
 from .wifi_dialog import WifiDialog
 from .worker import Job, TestJob
+from .batch_window import BatchWindow
 
 GUIDE = ('在 POS 上连续点击“微店24”字样，进入调试页。\n'
          '下拉至“USB 状态”，点击“切换模式”并选择 otg。\n'
@@ -67,6 +68,7 @@ class PosWindow(QMainWindow):
         self.store = Store(root / 'logs' / 'pos_check.db')
         self.settings = QSettings('Weidian', 'PosCheck')
         self.job = self.upload = self.report = None
+        self.batch_window = None
         self.connections = {}
         self.disconnected = Event()
         self.probe = None
@@ -102,7 +104,8 @@ class PosWindow(QMainWindow):
         self.device.setMinimumWidth(270)
         self.refresh = button('刷新设备', self.discover)
         row(layout, QLabel('工序'), self.station, QLabel('POS 设备'), self.device, self.refresh,
-            button('OTG 指引', self.guide), button('历史记录', self.history))
+            button('批量测试', self.batch_begin), button('OTG 指引', self.guide),
+            button('历史记录', self.history))
 
         self.wifi_dialog = None
         self.wifi_config = self.cfg['wifi'].copy()
@@ -393,6 +396,36 @@ class PosWindow(QMainWindow):
                                if not session.is_set() else None)
         job.question.connect(self.ask)
         self.launch(job, self.completed)
+
+    def batch_begin(self):
+        """Open a card for every currently online ADB device.
+
+        The existing single-device flow stays unchanged.  Batch mode uses all
+        online devices returned by the latest discovery and asks for an
+        explicit acknowledgement before starting concurrent tests.
+        """
+        if self.job or self.refresh_pending:
+            return
+        serials = [serial for serial, connection in self.connections.items()
+                   if connection.state == 'device']
+        if len(serials) < 2:
+            self.prompt.setText('批量测试至少需要两台已授权并在线的 POS。')
+            return
+        if self.mode == 'functional' and not self.wifi_config['ssid'].strip():
+            if not self.configure_wifi():
+                return
+        message = '将同时测试以下 POS：\n' + '\n'.join(serials)
+        if QMessageBox.question(self, '开始批量测试', message,
+                                QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        config = dict(self.cfg, screen_mode=self.screen_mode.currentData())
+        ssid = self.wifi_config['ssid'] if self.mode == 'functional' else ''
+        password = self.wifi_config['password'] if self.mode == 'functional' else ''
+        self.batch_window = BatchWindow(self, serials, self.mode, config, ssid, password, self.store)
+        self.batch_window.setAttribute(Qt.WA_DeleteOnClose)
+        self.batch_window.destroyed.connect(lambda: setattr(self, 'batch_window', None))
+        self.batch_window.show()
 
     def progress(self, key, result, detail):
         index = self.keys.index(key)

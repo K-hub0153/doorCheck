@@ -5,6 +5,8 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 from ..core.device import Device
 from ..core.flow import DeviceChanged, Flow, Report, Stopped
+from ..core.batch import BatchTestRunner
+from ..core.operations import print_and_record
 from ..utils.mes import MesError
 from src.utils.logger import logger
 
@@ -94,3 +96,86 @@ class TestJob(Job):
 
     def scan(self):
         return self.answer('')
+
+
+class BatchTestJob(Job):
+    """Run one isolated :class:`Flow` per selected POS concurrently.
+
+    Signals include the ADB serial as their first argument so a batch window
+    can update the correct device card and route a manual answer back to the
+    correct worker.  ``Job`` remains unchanged, which keeps the existing
+    single-device window and its error handling compatible.
+    """
+
+    changed = pyqtSignal(str, str, str, str)
+    identified = pyqtSignal(str, str, str)
+    question = pyqtSignal(str, str)
+
+    def __init__(self, serials, station, config, ssid, password, store, *,
+                 target=None, previous=None, max_workers=None):
+        self.serials = list(dict.fromkeys(serials))
+        self.cancel = Event()
+        self.runner = None
+        self._runner_args = (station, config, ssid, password, store)
+        self._runner_kw = dict(target=target, previous=previous, max_workers=max_workers)
+        super().__init__(self.execute)
+
+    def execute(self):
+        station, config, ssid, password, store = self._runner_args
+        self.runner = BatchTestRunner(self.serials, station, config, ssid, password, store,
+                                      owner=self, **self._runner_kw)
+        return self.runner.run()
+
+    def answer(self, serial, value):
+        if self.runner:
+            self.runner.answer(serial, value)
+
+    def clear_grid(self, serial):
+        if self.runner:
+            self.runner.clear_grid(serial)
+
+    def cancel_one(self, serial):
+        if self.runner:
+            self.runner.cancel_one(serial)
+
+    def cancel_all(self):
+        self.cancel.set()
+        if self.runner:
+            self.runner.stop()
+
+
+class BatchPrintJob(Job):
+    """Send successful batch labels one by one and isolate printer errors."""
+
+    printed = pyqtSignal(str, str, str)
+
+    def __init__(self, reports, store, printer_config, connections, session):
+        self.reports = dict(reports)
+        self.store = store
+        self.printer_config = printer_config
+        self.connections = connections
+        self.session = session
+        super().__init__(self.execute)
+
+    def execute(self):
+        results = {}
+        for serial, report in self.reports.items():
+            if not report.can_print:
+                detail = '测试未通过，未打印标签'
+                results[serial] = ('SKIP', detail)
+                self.printed.emit(serial, 'SKIP', detail)
+                continue
+            try:
+                print_and_record(self.store, report, serial, self.printer_config,
+                                 self.connections.get(serial), self.session)
+            except Exception as exc:
+                detail = str(exc) or '打印失败'
+                results[serial] = ('FAIL', detail)
+                logger.error('POS 批量标签打印失败 serial=%s detail=%s', serial, detail,
+                             exc_info=True)
+                self.printed.emit(serial, 'FAIL', detail)
+            else:
+                detail = f'标签已发送 · SN {report.sn}'
+                results[serial] = ('PASS', detail)
+                self.printed.emit(serial, 'PASS', detail)
+        return results
