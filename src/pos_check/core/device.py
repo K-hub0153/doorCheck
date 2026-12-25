@@ -16,7 +16,8 @@ from src.utils.logger import logger
 
 PACKAGE = 'com.weidian.posfixture'
 STATUS = f'/sdcard/Android/data/{PACKAGE}/files/status.json'
-DEBUG = 'com.weidian.retail/.business.debug.DebugActivity'
+RETAIL_PACKAGE = 'com.weidian.retail'
+DEBUG = RETAIL_PACKAGE + '/.business.debug.DebugActivity'
 WINDOWS = sys.platform == 'win32'
 
 # Only whole SCSI disks with a USB ancestor qualify. Read kernel metadata,
@@ -132,6 +133,26 @@ def serial_from_cpuinfo(output):
     return sn
 
 
+def retail_version_name(output):
+    # Updated system apps also have a factory copy in "Hidden system packages".
+    active = False
+    retail = False
+    for line in output.splitlines():
+        if line and not line[0].isspace():
+            active = line.strip() == 'Packages:'
+            retail = False
+        elif active:
+            entry = line.strip()
+            if entry.startswith('Package ['):
+                retail = entry.startswith(f'Package [{RETAIL_PACKAGE}]')
+            elif retail and entry.startswith('versionName='):
+                version = entry.partition('=')[2].strip()
+                if version and version.lower() not in ('null', 'unknown'):
+                    return version
+                break
+    raise RuntimeError('无法读取微店24收银台当前版本，请检查应用是否已安装')
+
+
 def wifi_info(output, ssid):
     info = re.search(r'SSID: "(.+?)", BSSID: .*?IP: /([\d.]+), .*?Supplicant state: COMPLETED.*?RSSI: (-?\d+)', output)
     if info and info[1] == ssid and info[2] != '0.0.0.0':
@@ -177,7 +198,7 @@ def pin_button(xml, enabled):
     points = []
     for node in ET.fromstring(xml).iter('node'):
         bounds = re.findall(r'\d+', node.get('bounds', ''))
-        if len(bounds) == 4 and node.get('package') == 'com.weidian.retail':
+        if len(bounds) == 4 and node.get('package') == RETAIL_PACKAGE:
             x, y, right, bottom = map(int, bounds)
             points.append((node.get('text'), (x + right) // 2, (y + bottom) // 2, bottom - y))
     for label, left, row, height in points:
@@ -202,6 +223,9 @@ class Device:
 
     def sn(self):
         return serial_from_cpuinfo(self.shell('cat', '/proc/cpuinfo'))
+
+    def retail_version(self):
+        return retail_version_name(self.shell('dumpsys', 'package', RETAIL_PACKAGE))
 
     def usb_ports(self):
         return usb_storage_ports(self.run('shell', USB_DISKS))

@@ -86,7 +86,7 @@ class PosWindow(QMainWindow):
         self.setCentralWidget(QWidget())
         layout = QVBoxLayout(self.centralWidget())
         layout.setContentsMargins(22, 18, 22, 18)
-        layout.setSpacing(12)
+        layout.setSpacing(10)
         self.setStyleSheet("""
             QMainWindow {background: #f4f7fb;}
             QLabel {color: #203655;}
@@ -130,12 +130,19 @@ class PosWindow(QMainWindow):
             lambda: self.settings.setValue('screen_mode', self.screen_mode.currentData()))
         row(layout, self.identity, self.state, self.wifi_button, self.mes_button, self.printer_button,
             self.screen_label, self.screen_mode)
+        self.version_label = QLabel('微店24收银台预期版本')
+        self.expected_version = QLineEdit()
+        self.expected_version.setPlaceholderText('必填，请按「App 信息」中的版本填写，例如 3.9.25')
+        self.expected_version.setText(self.settings.value('expected_version', '', type=str))
+        self.expected_version.textChanged.connect(self.version_changed)
+        self.version_label.setBuddy(self.expected_version)
+        row(layout, self.version_label, self.expected_version)
         self.grid = table(['检测项目', '结果', '工位提示与实测值', '单项操作'])
         self.grid.horizontalHeader().setStretchLastSection(False)
         self.grid.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.grid.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
         self.grid.setColumnWidth(3, 106)
-        self.grid.setStyleSheet('QPushButton {padding: 4px 10px; margin: 2px 6px;}'
+        self.grid.setStyleSheet('QPushButton {padding: 2px 10px; margin: 2px 6px;}'
                                 'QPushButton:enabled {color: #125cac;}')
         layout.addWidget(self.grid, 1)
         self.prompt = QLabel()
@@ -270,6 +277,8 @@ class PosWindow(QMainWindow):
         self.state.setText('待测试')
         self.identity.setText('等待读取设备 SN')
         self.wifi_button.setVisible(self.mode == 'functional')
+        self.version_label.setVisible(self.mode == 'functional')
+        self.expected_version.setVisible(self.mode == 'functional')
         self.screen_label.setVisible(self.mode == 'screen')
         self.screen_mode.setVisible(self.mode == 'screen')
         self.keys = list(TESTS[self.mode])
@@ -289,7 +298,7 @@ class PosWindow(QMainWindow):
 
     def busy(self, running):
         for widget in (self.device, self.station, self.refresh, self.printer_button,
-                       self.mes_button, self.screen_mode):
+                       self.mes_button, self.screen_mode, self.expected_version):
             widget.setEnabled(not running)
         self.update_start()
         self.stop.setEnabled(running and isinstance(self.job, TestJob))
@@ -377,9 +386,34 @@ class PosWindow(QMainWindow):
         logger.warning('POS ADB %s，%s', self.state.text(), message)
         self.prompt.setText(message + suffix)
 
+    def version_changed(self, text):
+        if (self.mode == 'functional' and self.report and 'VERSION' in self.report.items
+                and text.strip() != self.report.expected_version):
+            self.report.items.pop('VERSION')
+            self.progress('VERSION', '待测', '预期版本已修改，请重新校验。')
+            self.state.setText('待复测')
+            self.prompt.setText('预期版本已修改，请重新执行“软件版本校验”。')
+            self.busy(bool(self.job))
+
+    def test_config(self, target=None):
+        config = dict(self.cfg, screen_mode=self.screen_mode.currentData())
+        if self.mode == 'functional':
+            version = self.expected_version.text().strip()
+            if target in (None, 'VERSION'):
+                if not version:
+                    self.prompt.setText('请先填写微店24收银台预期版本，需与 POS 上「App 信息」中的版本一致。')
+                    self.expected_version.setFocus()
+                    return None
+                self.settings.setValue('expected_version', version)
+            config['expected_version'] = version
+        return config
+
     def begin(self, target=None):
         action = self.actions[target] if target else self.start
         if self.job or not action.isEnabled():
+            return
+        config = self.test_config(target)
+        if config is None:
             return
         needs_wifi = self.mode == 'functional' and target in (None, 'WIFI')
         if needs_wifi and not self.wifi_config['ssid'].strip():
@@ -393,7 +427,6 @@ class PosWindow(QMainWindow):
             self.reset()
         self.state.setText('测试中' if target is None else '单项测试中')
         self.prompt.setText('请保持 USB 连接，等待工位提示。')
-        config = dict(self.cfg, screen_mode=self.screen_mode.currentData())
         job = TestJob(self.device.currentData(), self.mode, config,
                       ssid, password, self.store,
                       target=target, previous=self.report)
@@ -424,15 +457,19 @@ class PosWindow(QMainWindow):
         if len(serials) < 2:
             self.prompt.setText('批量测试至少需要两台已授权并在线的 POS。')
             return
+        config = self.test_config()
+        if config is None:
+            return
         if self.mode == 'functional' and not self.wifi_config['ssid'].strip():
             if not self.configure_wifi(serials[0]):
                 return
         message = '将同时测试以下 POS：\n' + '\n'.join(serials)
+        if self.mode == 'functional':
+            message += f"\n\n微店24收银台预期版本  {config['expected_version']}"
         if QMessageBox.question(self, '开始批量测试', message,
                                 QMessageBox.Yes | QMessageBox.No,
                                 QMessageBox.Yes) != QMessageBox.Yes:
             return
-        config = dict(self.cfg, screen_mode=self.screen_mode.currentData())
         ssid = self.wifi_config['ssid'] if self.mode == 'functional' else ''
         password = self.wifi_config['password'] if self.mode == 'functional' else ''
         self.batch_window = BatchWindow(self, serials, self.mode, config, ssid, password, self.store)
@@ -447,7 +484,7 @@ class PosWindow(QMainWindow):
         self.actions[key].setText('重试' if result in ('PASS', 'FAIL') else '单项测试')
         self.grid.setItem(index, 1, cell)
         self.grid.setItem(index, 2, QTableWidgetItem(detail))
-        self.grid.resizeRowToContents(index)
+        self.grid.setRowHeight(index, max(36, self.grid.sizeHintForRow(index)))
         self.grid.scrollToItem(cell)
         self.clear.setVisible(key == 'TOUCH' and result == '执行中')
         if result == '执行中':
@@ -649,6 +686,8 @@ class PosWindow(QMainWindow):
         def details(index, column):
             report = json.loads(rows[index][-1])
             steps = TESTS[report['station']]
+            if 'HEADPHONE' in report['items']:
+                steps = dict(steps, MIC='录音与回放', HEADPHONE='3.5 mm 耳机接口')
             text = [f"{report['model']}  SN  {report['sn']}"]
             for key, item in report['items'].items():
                 text.append(f"{steps.get(key, key)}  {item['results']}  {item['detail']}")

@@ -12,8 +12,9 @@ STATIONS = {'functional': '功能测试', 'screen': '保压后屏幕测试'}
 SCREEN_COLORS = ('红色', '橙色', '黄色', '绿色', '蓝色', '靛色', '紫色', '白色', '黑色')
 COMMON = {'SN': '设备识别', 'MODE': '霸屏与生产模式'}
 TESTS = {
-    'functional': {**COMMON, 'WIFI': '无线网络与 MAC', 'ETH': '有线网口', 'USB': 'USB 接口',
-                   'SPEAKER': '喇叭与音量', 'MIC': '录音与回放', 'HEADPHONE': '3.5 mm 耳机接口',
+    'functional': {**COMMON, 'VERSION': '软件版本校验', 'WIFI': '无线网络与 MAC',
+                   'ETH': '有线网口', 'USB': 'USB 接口',
+                   'SPEAKER': '喇叭与音量', 'MIC': '录音与 3.5 mm 耳机回放',
                    'LIGHT': '屏幕亮度', 'TOUCH': '触摸方格'},
     'screen': {**COMMON, 'SCREEN': '烤鸡与屏幕检查', 'SCAN': '机身标签核对'},
 }
@@ -33,6 +34,7 @@ class Report:
     # Which checks ran during this attempt. Printing releases the entire latest snapshot.
     measured: list = field(default_factory=list)
     restore_pin: bool = False
+    expected_version: str = ''
 
     @property
     def missing(self):
@@ -103,6 +105,10 @@ class Flow:
         logger.info('POS 测试轮次开始 serial=%s station=%s target=%s', r.serial, r.station, target or 'ALL')
         if target and target not in TESTS[r.station]:
             raise ValueError('当前工序不存在该检测项')
+        if r.station == 'functional':
+            r.expected_version = cfg.get('expected_version', '').strip()
+            if target in (None, 'VERSION') and not r.expected_version:
+                raise ValueError('请先填写微店24收银台预期版本')
 
         def identify():
             sn = d.sn()
@@ -110,6 +116,8 @@ class Flow:
                 if (r.serial, r.station, sn) != (previous.serial, previous.station, previous.sn):
                     raise DeviceChanged('设备或工序已变化，已清空上次结果，请重新测试')
                 r.items = previous.items.copy()
+                if previous.expected_version != r.expected_version:
+                    r.items.pop('VERSION', None)
                 r.mac = previous.mac
                 r.restore_pin = previous.restore_pin
             r.sn = sn
@@ -121,6 +129,13 @@ class Flow:
             d.restore_pin = r.restore_pin
             d.prepare()
             return '生产模式已启动'
+
+        def version():
+            actual = d.retail_version()
+            detail = f'微店24收银台 · 预期 {r.expected_version}，实测 {actual}'
+            if actual != r.expected_version:
+                raise RuntimeError(detail + '，版本不一致')
+            return detail
 
         def wifi():
             r.mac = ''
@@ -137,14 +152,13 @@ class Flow:
             self.verify_sn()
             return '已卸载产测程序，霸屏状态已复核'
 
-        actions = dict(WIFI=wifi, ETH=lambda: d.ethernet(cfg['ethernet_min_mbps']),
+        actions = dict(VERSION=version, WIFI=wifi, ETH=lambda: d.ethernet(cfg['ethernet_min_mbps']),
                        USB=self.usb, SPEAKER=self.speaker, MIC=self.microphone,
-                       HEADPHONE=self.headphone, LIGHT=self.brightness,
-                       TOUCH=self.touch, SCREEN=self.screen, SCAN=self.scan)
+                       LIGHT=self.brightness, TOUCH=self.touch, SCREEN=self.screen, SCAN=self.scan)
         # Every attempt verifies identity. Some checks need no APK.
         if not self.step('SN', identify):
             return r
-        independent = {'ETH', 'USB', 'SCAN'}
+        independent = {'VERSION', 'ETH', 'USB', 'SCAN'}
         if target == 'SN':
             return r
         if target in independent:
@@ -198,25 +212,20 @@ class Flow:
         self.ui.confirm('喇叭是否先小声后大声（10 → 15），两次声音均清晰无杂音？')
         return '音量 10 → 15，听检通过'
 
-    def headphone(self):
-        self.ui.progress('HEADPHONE', '执行中', '请听 3.5 mm 耳机中的测试音。')
-        self.ui.pause(1)
-        self.device.command('headphone')
-        self.ui.pause(2)
-        self.ui.confirm('耳机里能听到测试音吗？')
-        return '人工确认耳机有声'
-
     def microphone(self):
-        self.ui.progress('MIC', '执行中', '请对 POS 说话，录制 4 秒后自动回放')
+        self.ui.progress('MIC', '执行中', '请戴好 3.5 mm 耳机并对 POS 说话，录制 4 秒后自动回放。')
         self.device.command('record')
         self.ui.pause(4)
         amplitude = self.device.command('stop')['value']
+        if amplitude <= 0:
+            raise RuntimeError('未检测到录音信号')
+        self.ui.progress('MIC', '执行中', '正在通过 3.5 mm 耳机回放录音，请听耳机中的声音。')
         length = self.device.command('play')['value']
-        if amplitude <= 0 or not 1000 <= length <= 15000:
-            raise RuntimeError('录音时长或音量异常')
+        if not 1000 <= length <= 15000:
+            raise RuntimeError('录音时长异常')
         self.ui.pause(length / 1000)
-        self.ui.confirm('回放中能否清晰听到刚才说的话？')
-        return f'录音 {length} ms，峰值 {amplitude}，回放通过'
+        self.ui.confirm('能否从 3.5 mm 耳机中清晰听到刚才说的话？仅喇叭有声请选择不通过。')
+        return f'录音 {length} ms，峰值 {amplitude}，3.5 mm 耳机回放通过'
 
     def brightness(self):
         levels = self.config['brightness_percent']

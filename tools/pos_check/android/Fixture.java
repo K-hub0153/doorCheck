@@ -21,7 +21,7 @@ public final class Fixture extends Activity {
     private final Runnable stopStress = this::stopLoad;
     private AudioManager audio;
     private int originalVolume = -1;
-    private final Runnable stopTone = this::releaseTone;
+    private final Runnable stopTone = this::releasePlayback;
     private ToneGenerator tone;
     private MediaRecorder recorder;
     private MediaPlayer player;
@@ -94,15 +94,21 @@ public final class Fixture extends Activity {
                     show("正在连接 Wi-Fi"); break;
                 case "quieter":
                 case "louder":
-                case "headphone":
-                    boolean headphone = "headphone".equals(action);
-                    int volume = headphone ? 5 : ("quieter".equals(action) ? 10 : 15);
-                    result = playTone(headphone, volume);
+                    result = playTone("quieter".equals(action) ? 10 : 15);
                     break;
                 case "record":
-                    show("拾音器检测\n请对着麦克风说话");
+                    show("请对着 POS 说话\n4 秒后通过 3.5 mm 耳机回放");
                     recorder = new MediaRecorder();
                     recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        // A headset with a microphone must not replace the POS microphone.
+                        for (AudioDeviceInfo input : audio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                            if (input.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+                                recorder.setPreferredDevice(input);
+                                break;
+                            }
+                        }
+                    }
                     recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
                     recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                     recorder.setOutputFile(clip.getPath());
@@ -116,15 +122,14 @@ public final class Fixture extends Activity {
                     recorder.stop();
                     recorder.release();
                     recorder = null;
-                    if (result <= 0) throw new IOException("未检测到声音");
                     break;
                 case "play":
-                    show("拾音器检测\n正在回放");
-                    player = new MediaPlayer();
-                    player.setDataSource(clip.getPath());
-                    player.prepare();
-                    player.start();
-                    result = player.getDuration();
+                    AudioDeviceInfo headphones = wiredHeadphones();
+                    if (headphones == null) {
+                        reply("未检测到 3.5 mm 耳机，请插好耳机后重试", 0);
+                        return;
+                    }
+                    result = playRecording(headphones);
                     break;
                 case "brightness":
                     int percent = Integer.parseInt(arg);
@@ -208,32 +213,65 @@ public final class Fixture extends Activity {
         }
     }
 
-    private int playTone(boolean headphone, int volume) throws IOException {
-        releaseTone();
+    private AudioDeviceInfo wiredHeadphones() {
+        for (AudioDeviceInfo output : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (output.getType() == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    output.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET) return output;
+        }
+        return null;
+    }
+
+    private int playRecording(AudioDeviceInfo headphones) throws IOException {
+        releasePlayback();
+        originalVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        try {
+            player = new MediaPlayer();
+            player.setDataSource(clip.getPath());
+            player.prepare();
+            if (Build.VERSION.SDK_INT >= 28) player.setPreferredDevice(headphones);
+            player.setOnCompletionListener(mp -> releasePlayback());
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, 5, 0);
+            if (audio.getStreamVolume(AudioManager.STREAM_MUSIC) != 5)
+                throw new IOException("耳机音量设置失败");
+            show("3.5 mm 耳机回放\n请听刚才的录音");
+            player.start();
+            return player.getDuration();
+        } catch (IOException | RuntimeException e) {
+            releasePlayback();
+            throw e;
+        }
+    }
+
+    private int playTone(int volume) throws IOException {
+        releasePlayback();
         int stream = AudioManager.STREAM_MUSIC;
         originalVolume = audio.getStreamVolume(stream);
         try {
             audio.setStreamVolume(stream, volume, 0);
             int actual = audio.getStreamVolume(stream);
-            show((headphone ? "耳机检测  " : "喇叭检测  ") + actual + " / " + audio.getStreamMaxVolume(stream));
-            if (!headphone && actual != volume) {
-                releaseTone();
+            show("喇叭检测  " + actual + " / " + audio.getStreamMaxVolume(stream));
+            if (actual != volume) {
+                releasePlayback();
                 return actual;
             }
-            int duration = headphone ? 1800 : 1200;
+            int duration = 1200;
             tone = new ToneGenerator(stream, 85);
             if (!tone.startTone(ToneGenerator.TONE_DTMF_5, duration))
                 throw new IOException("播放失败");
             handler.postDelayed(stopTone, duration);
             return actual;
         } catch (IOException | RuntimeException e) {
-            releaseTone();
+            releasePlayback();
             throw e;
         }
     }
 
-    private void releaseTone() {
+    private void releasePlayback() {
         handler.removeCallbacks(stopTone);
+        if (player != null) {
+            player.release();
+            player = null;
+        }
         if (tone != null) {
             tone.release();
             tone = null;
@@ -275,8 +313,7 @@ public final class Fixture extends Activity {
     @Override protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
         endStress();
-        releaseTone();
-        if (player != null) player.release();
+        releasePlayback();
         if (recorder != null) recorder.release();
         clip.delete();
         super.onDestroy();
