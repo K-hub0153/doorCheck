@@ -86,10 +86,10 @@ class StartupDialog(QDialog):
             ('🏠  智能室内音箱产测工具', 'speaker_indoor'),
             ('🌳  智能室外音箱产测工具', 'speaker_outdoor'),
             ('📱  POS 整机产测工具', 'pos_check'),
-            ('📦  扫码打印工具', 'qrcode_print'),
+            ('⏱️  POS 整机老化工具', 'pos_aging'),
             ('🔎  音箱设备序列号比对工具', 'speaker_sn_compare'),
             ('⏱️  主控设备老化工具', 'master_aging'),
-            ('⏱️  POS 整机老化工具', 'pos_aging'),
+            ('📦  扫码打印工具', 'qrcode_print'),
         ]
         for index, (text, mode) in enumerate(tools):
             button = QPushButton(text)
