@@ -1,0 +1,37 @@
+# POS 本地账号。enabled 设为 false 可停用，账号名限字母、数字、下划线和短横线。
+# 新增或重置时可用 password 字段填写带引号的密码，并删除该账号原有的 password_hash。
+# 已有 password_hash 使用 PBKDF2-HMAC-SHA256，600000 轮，存放十六进制盐值和摘要。
+accounts:
+- username: admin
+  enabled: true
+  password_hash: dba299e2384ed65216e78491d9af4700:7be1c3cb7bbf97fbbc30d873a7f789cffe5d747d6edf0c7a640810066ed10fed
+- username: wd2401
+  enabled: true
+  password_hash: 5663f6ff4242a4d5e04931b386a496ce:c35f0281bfa20ab398340449296fb2f642d9d87edb4c2b814698b9d6751482ca
+- username: wd2402
+  enabled: true
+  password_hash: 163f1b01c3dfdc048098416120d02fac:b3f1e819a2fb63128ce5b4970eb4eafe8316bf4a8baac768ce931d47c52cfb3b
+- username: wd2403
+  enabled: true
+  password_hash: ca6495b8ac497792e53b9ce4d66e8951:11ddb9931ae51c8f8631d3bd9cdbb2e16af2e1295d1c4e7faf2203ef32eca2d5
+- username: wd2404
+  enabled: true
+  password_hash: 03e7ee53782587140955e7006346f2b4:b59b6f8d731f7459b5e806d7b8517136524d3d5da649363c587454b9bc93977a
+- username: wd2405
+  enabled: true
+  password_hash: 1661c6b0883f0f16285e32a5411aa8a1:a01aa682be9913fc2e85dbf4bf4b2a66e755827ac70d011732e9052c553c4cd8
+- username: wd2406
+  enabled: true
+  password_hash: 6b2511e3d9aa443d1ccc202905b0e8d5:e08a6a74f7a110bfa92325c465fd4a916df30f2579a232c67bd642d164c4776e
+- username: wd2407
+  enabled: true
+  password_hash: 2c2d9f8f3ba88954e1732ecda3761d61:32cb2f477faedb0d2fe983afdc99821d982aae2803a678818ca25574ed313f1c
+- username: wd2408
+  enabled: true
+  password_hash: 68f6f7ac2d363f0b81e8ba369e979a23:7098cf07eacdd366bc5749bf6cf320f51e4fc93dba9d5cb6801552ff9f530882
+- username: wd2409
+  enabled: true
+  password_hash: 99d86ce6414344d01e1a4f3ecd5bbcd9:3fd95d98505ba12ecf5a01b778732bedb273a58c43c8ba2b9d99054da12747e5
+- username: wd2410
+  enabled: true
+  password_hash: 86ea6a82b9e4d85aa5e5ed2211f18781:ff068dcb650a1bd52f0941e111d82b4666924d21b22f9bc4fcc6d024b103bdad

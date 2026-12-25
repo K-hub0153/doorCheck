@@ -316,7 +316,19 @@ class BuildScript:
                         "--specpath", str(self.build_dir)])
             cmd.extend(["--osx-bundle-identifier", "com.weidian.devicefactorytool"])
             for resource, target in self.external_dirs:
-                cmd.extend(["--add-data", f"{self.project_root / resource}:{target}"])
+                source = self.project_root / resource
+                if resource == 'config' and (source / 'pos_aging' / 'plans.yaml').is_file():
+                    # 只排除 POS 老化运行时保存的个人计划，其他工具仍整目录打包。
+                    for item in source.iterdir():
+                        if item.name == 'pos_aging':
+                            for file in item.iterdir():
+                                if file.name != 'plans.yaml':
+                                    cmd.extend(["--add-data", f"{file}:{target}/pos_aging"])
+                        else:
+                            dest = f"{target}/{item.name}" if item.is_dir() else target
+                            cmd.extend(["--add-data", f"{item}:{dest}"])
+                else:
+                    cmd.extend(["--add-data", f"{source}:{target}"])
 
         # 添加图标
         icon_path = self.project_root / "src" / "ui" / "icon" / "vdian.ico"
@@ -416,6 +428,8 @@ class BuildScript:
                 shutil.rmtree(dst_path)
 
             shutil.copytree(src_path, dst_path)
+            if src == 'config':
+                (dst_path / 'pos_aging' / 'plans.yaml').unlink(missing_ok=True)
 
             # 使用字节读写，避免 Windows 文本模式重新引入 CRLF。
             for script_path in dst_path.rglob("*.sh"):

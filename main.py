@@ -4,11 +4,7 @@ import ctypes
 from PyQt5.QtWidgets import QApplication, QDialog
 from PyQt5.QtGui import QIcon
 from src.ui.startup_dialog import StartupDialog
-from src.ui.main_window import MainWindow
-from src.ui.speaker_test_window import SpeakerTestWindow
-from src.qrcode_print.qrcode_print_window import QRCodePrintWindow
 from src.utils.logger import logger
-from src.qrcode_print.config import QRCodePrintConfig
 
 
 def get_icon_path():
@@ -61,6 +57,7 @@ def main():
     # 根据选择创建对应的主窗口
     try:
         if mode == 'door':
+            from src.ui.main_window import MainWindow
             logger.info("启动智能门控产测工具")
             window = MainWindow()
         elif mode == 'master_control':
@@ -82,9 +79,11 @@ def main():
                 return
             window = MasterAgingWindow(storage)
         elif mode == 'speaker_indoor':
+            from src.ui.speaker_test_window import SpeakerTestWindow
             logger.info("启动智能室内音箱产测工具")
             window = SpeakerTestWindow(speaker_type='indoor')
         elif mode == 'speaker_outdoor':
+            from src.ui.speaker_test_window import SpeakerTestWindow
             logger.info("启动智能室外音箱产测工具")
             window = SpeakerTestWindow(speaker_type='outdoor')
         elif mode == 'speaker_sn_compare':
@@ -92,6 +91,11 @@ def main():
 
             logger.info("启动音箱设备序列号比对工具")
             window = SpeakerSnCompareWindow()
+        elif mode == 'pos_aging':
+            from src.pos_aging.window import open_station
+            window = open_station()
+            if window is None:
+                return
         elif mode == 'pos_check':
             from src.pos_check.gui.main_window import PosWindow
             try:
@@ -101,6 +105,8 @@ def main():
                 QMessageBox.critical(None, 'POS 初始化失败', str(exc))
                 raise
         elif mode == 'qrcode_print':
+            from src.qrcode_print.config import QRCodePrintConfig
+            from src.qrcode_print.qrcode_print_window import QRCodePrintWindow
             logger.info("启动扫码打印工具")
             config = QRCodePrintConfig()
             window = QRCodePrintWindow(config)

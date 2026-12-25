@@ -89,6 +89,7 @@ class StartupDialog(QDialog):
             ('📦  扫码打印工具', 'qrcode_print'),
             ('🔎  音箱设备序列号比对工具', 'speaker_sn_compare'),
             ('⏱️  主控设备老化工具', 'master_aging'),
+            ('⏱️  POS 整机老化工具', 'pos_aging'),
         ]
         for index, (text, mode) in enumerate(tools):
             button = QPushButton(text)
