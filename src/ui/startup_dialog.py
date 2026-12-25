@@ -1,4 +1,4 @@
-from PyQt5.QtWidgets import QDialog, QVBoxLayout, QGridLayout, QPushButton, QLabel, QScrollArea, QWidget
+from PyQt5.QtWidgets import QDialog, QVBoxLayout, QGridLayout, QPushButton, QLabel, QSizePolicy
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont, QIcon
 import os
@@ -30,7 +30,7 @@ class StartupDialog(QDialog):
     def init_ui(self):
         self.setWindowTitle('智能设备产测工具 - 选择模式')
         self.setMinimumSize(700, 560)
-        self.resize(700, 640)
+        self.resize(700, 580)
 
         # 设置窗口图标
         icon_path = self._get_icon_path()
@@ -47,8 +47,8 @@ class StartupDialog(QDialog):
                 color: white;
                 border: none;
                 border-radius: 8px;
-                padding: 20px;
-                font-size: 15px;
+                padding: 12px 16px;
+                font-size: 14px;
                 font-weight: bold;
             }
             QPushButton:hover {
@@ -60,26 +60,26 @@ class StartupDialog(QDialog):
         """)
 
         layout = QVBoxLayout()
-        layout.setSpacing(20)
-        layout.setContentsMargins(36, 32, 36, 32)
+        layout.setSpacing(12)
+        layout.setContentsMargins(42, 28, 42, 28)
 
         # 标题
         title = QLabel('智能设备产测工具')
         title.setFont(self.ui_font(14, bold=True))
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet('color: #1976D2; margin-bottom: 10px;')
+        title.setStyleSheet('color: #1976D2;')
         layout.addWidget(title)
 
         # 副标题
         subtitle = QLabel('请选择产测工具类型')
         subtitle.setFont(self.ui_font(9))
         subtitle.setAlignment(Qt.AlignCenter)
-        subtitle.setStyleSheet('color: #757575; margin-bottom: 20px;')
+        subtitle.setStyleSheet('color: #757575; margin-bottom: 8px;')
         layout.addWidget(subtitle)
 
         tools_grid = QGridLayout()
         tools_grid.setHorizontalSpacing(16)
-        tools_grid.setVerticalSpacing(16)
+        tools_grid.setVerticalSpacing(12)
         tools = [
             ('🖥️  主控设备产测工具', 'master_control'),
             ('🚪  智能门控产测工具', 'door'),
@@ -93,18 +93,13 @@ class StartupDialog(QDialog):
         ]
         for index, (text, mode) in enumerate(tools):
             button = QPushButton(text)
-            button.setFont(self.ui_font(12))
-            button.setMinimumHeight(92)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            button.setMinimumHeight(66)
+            button.setMaximumHeight(78)
             button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda checked=False, selected_mode=mode: self.select_mode(selected_mode))
             tools_grid.addWidget(button, index // 2, index % 2)
-        tools_container = QWidget()
-        tools_container.setLayout(tools_grid)
-        tools_scroll = QScrollArea()
-        tools_scroll.setWidgetResizable(True)
-        tools_scroll.setFrameShape(QScrollArea.NoFrame)
-        tools_scroll.setWidget(tools_container)
-        layout.addWidget(tools_scroll)
+        layout.addLayout(tools_grid, 1)
 
         self.setLayout(layout)
 
