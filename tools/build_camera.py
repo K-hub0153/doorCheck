@@ -178,6 +178,32 @@ def checkout(repo, branch, source, system, local_dir=None):
     return commit
 
 
+def adapt_ffmpeg_errors(source):
+    """Only patch the temporary Windows checkout. MinGW rejects av_err2str's C99 array."""
+    player = source / 'src/ffmpegplayer.cpp'
+    if not player.is_file():
+        return
+    code = player.read_bytes()
+    calls = code.count(b'av_err2str(')
+    if not calls:
+        return
+    include = b'#include "ffmpegplayer.h"'
+    if include not in code:
+        raise CameraToolError('ffmpegplayer.cpp 的头文件已变化，请检查 av_err2str 兼容处理。')
+    helper = b'''
+
+static QString cameraFFmpegError(int code)
+{
+    char buffer[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(code, buffer, sizeof(buffer));
+    return QString::fromUtf8(buffer);
+}
+'''
+    code = code.replace(include, include + helper, 1)
+    player.write_bytes(code.replace(b'av_err2str(', b'cameraFFmpegError('))
+    print(f'已适配 MinGW 下的 FFmpeg 错误信息转换（{calls} 处）', flush=True)
+
+
 def configure(source, system, arch, repo, local_dir=None):
     args = ['-DCMAKE_BUILD_TYPE=Release', '-DENABLE_PRINT_SUPPORT=ON']
     if system == 'Darwin':
@@ -206,6 +232,7 @@ def configure(source, system, arch, repo, local_dir=None):
         args += ['-DWrapOpenGL_AGL:STRING=$<0:AGL>', '-DCMAKE_OSX_ARCHITECTURES=' + target,
                  '-DCMAKE_PREFIX_PATH=' + ';'.join(map(str, prefixes))]
     elif system == 'Windows':
+        adapt_ffmpeg_errors(source)
         qt = next((source / 'qt-windows').glob('*/mingw_64'))
         qr = source / 'qrencode-windows/mingw64'
         # The repository ships the DLL without an import library. MinGW links it directly.
