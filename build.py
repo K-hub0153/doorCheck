@@ -16,9 +16,20 @@ import plistlib
 from pathlib import Path
 from typing import Optional, List, Tuple
 
+from tools.build_camera import build_camera
+
+# 摄像头打包配置。直接运行本脚本即生效，命令行参数可临时覆盖。
+CAMERA_ENABLED = True  # 改为 False 可关闭默认编译
+CAMERA_BRANCH = 'dev_20261211'
+CAMERA_REPO = 'ssh://git@gitlab.vdian.net:60022/laicunli/cameraTester.git'  # 也可填写本地 Git 仓库路径
+CAMERA_LOCAL_DIR = Path.home() / 'IdeaProjects' / 'cameraTester'  # 复用本机 Git 对象和 macOS 编译依赖
+
 
 class BuildScript:
-    def __init__(self, macos_arch: Optional[str] = None):
+    def __init__(self, macos_arch: Optional[str] = None,
+                 camera_branch=CAMERA_BRANCH if CAMERA_ENABLED else None, camera_repo=CAMERA_REPO):
+        self.camera_branch = camera_branch
+        self.camera_repo = camera_repo
         self.system = platform.system()
         self.macos_arch = macos_arch or platform.machine()
         self.project_root = Path(__file__).parent.absolute()
@@ -510,6 +521,11 @@ class BuildScript:
         if not app.is_dir():
             self.print_error('未生成 macOS .app')
             return False
+        if self.camera_branch:
+            camera = self.dist_dir / 'camera' / 'CameraTester.app'
+            target = app / 'Contents' / 'Helpers' / camera.name
+            target.parent.mkdir(exist_ok=True)
+            subprocess.run(['/usr/bin/ditto', str(camera), str(target)], check=True)
         if not self.validate_macos_bundle(app):
             return False
         plist_path = app / 'Contents' / 'Info.plist'
@@ -584,9 +600,16 @@ class BuildScript:
         except OSError as e:
             self.print_warning(f'无法删除空目录 {build_root}: {e}')
 
+    def prepare_camera(self):
+        self.print_header(f'编译摄像头产测工具 ({self.camera_branch})')
+        target = self.dist_dir / 'camera'
+        build_camera(self.camera_repo, self.camera_branch, self.system,
+                     self.macos_arch, self.build_dir, target, CAMERA_LOCAL_DIR)
+        self.print_success(f'摄像头产测工具已生成: {target}')
+
     def build(self) -> bool:
         """执行完整的构建流程"""
-        self.print_header(f"门锁产测工具打包脚本 ({self.system})")
+        self.print_header(f"智能设备产测工具打包脚本 ({self.system})")
 
         # 检查Python版本
         if not self.check_python_version():
@@ -607,6 +630,9 @@ class BuildScript:
 
         print()
 
+        if self.camera_branch:
+            self.prepare_camera()
+
         # 运行打包
         if not self.run_pyinstaller():
             return False
@@ -626,7 +652,7 @@ class BuildScript:
         return success
 
 
-def build_macos_architectures(architectures) -> bool:
+def build_macos_architectures(architectures, camera_args=()) -> bool:
     """使用隔离环境分别构建；Apple Silicon 上的 Intel 构建需要 Rosetta 2。"""
     root = Path(__file__).resolve().parent
     python = Path(sys.executable).resolve()
@@ -665,7 +691,7 @@ def build_macos_architectures(architectures) -> bool:
             subprocess.run(prefix + ['-m', 'pip', 'install', '--prefer-binary',
                                      '-r', str(requirement_file)], check=True)
             marker.write_text(fingerprint)
-        subprocess.run(prefix + [str(root / 'build.py'), '--macos-arch', arch],
+        subprocess.run(prefix + [str(root / 'build.py'), '--macos-arch', arch, *camera_args],
                        cwd=root, check=True)
     print('\n两个原生 macOS 安装包均已生成：dist/*_arm64.dmg 和 dist/*_x86_64.dmg')
     return True
@@ -675,16 +701,36 @@ def main():
     """主函数"""
     parser = argparse.ArgumentParser(description='智能设备产测工具打包脚本')
     parser.add_argument('--macos-arch', choices=('both', 'arm64', 'x86_64', 'universal2'),
-                        help='macOS 默认分别构建 Intel 和 M 芯片包；universal2 需自备双架构依赖')
+                        help='集成摄像头时默认当前架构，否则默认 both；universal2 需双架构依赖')
+    parser.add_argument('--camera-branch', help='覆盖脚本中的摄像头分支，当前为 ' + CAMERA_BRANCH)
+    parser.add_argument('--camera-repo', help='覆盖脚本中的摄像头 Git 地址或本机仓库目录')
+    parser.add_argument('--camera-only', action='store_true', help='只构建摄像头，供源码首页调试')
     args = parser.parse_args()
+    if args.camera_only and args.macos_arch == 'both':
+        parser.error('--camera-only 请指定单个架构')
+    if (CAMERA_ENABLED or args.camera_only or args.camera_repo) and args.camera_branch is None:
+        args.camera_branch = CAMERA_BRANCH
+    args.camera_repo = args.camera_repo or CAMERA_REPO
+    if args.camera_branch is not None and not args.camera_branch.strip():
+        parser.error('--camera-branch 不能为空')
+    if args.camera_branch and platform.system() == 'Darwin' and not args.macos_arch:
+        args.macos_arch = platform.machine()
     if args.macos_arch and platform.system() != 'Darwin':
         parser.error('--macos-arch 仅适用于 macOS')
 
     try:
         if platform.system() == 'Darwin' and args.macos_arch in (None, 'both'):
-            success = build_macos_architectures(('arm64', 'x86_64'))
+            camera_args = []
+            if args.camera_branch:
+                camera_args = ['--camera-branch', args.camera_branch, '--camera-repo', args.camera_repo]
+            success = build_macos_architectures(('arm64', 'x86_64'), camera_args)
         else:
-            success = BuildScript(macos_arch=args.macos_arch).build()
+            builder = BuildScript(args.macos_arch, args.camera_branch, args.camera_repo)
+            if args.camera_only:
+                builder.prepare_camera()
+                success = True
+            else:
+                success = builder.build()
         sys.exit(0 if success else 1)
     except KeyboardInterrupt:
         print("\n\n用户取消打包")

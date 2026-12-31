@@ -91,6 +91,9 @@ class StartupDialog(QDialog):
             ('⏱️  主控设备老化工具', 'master_aging'),
             ('📦  扫码打印工具', 'qrcode_print'),
         ]
+        from src.utils.camera_launcher import camera_executable
+        if not getattr(sys, 'frozen', False) or camera_executable().is_file():
+            tools.append(('📷  摄像头产测工具', 'camera'))
         for index, (text, mode) in enumerate(tools):
             button = QPushButton(text)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)

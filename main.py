@@ -45,7 +45,19 @@ def main():
     if icon and not icon.isNull():
         startup_dialog.setWindowIcon(icon)
 
-    result = startup_dialog.exec_()
+    while True:
+        result = startup_dialog.exec_()
+        if result != QDialog.Accepted or startup_dialog.selected_mode != 'camera':
+            break
+        from src.utils.camera_launcher import launch_camera
+        try:
+            pid = launch_camera()
+            logger.info("已启动摄像头产测工具，PID %s", pid)
+            return
+        except OSError as exc:
+            from PyQt5.QtWidgets import QMessageBox
+            logger.error("摄像头产测工具启动失败: %s", exc)
+            QMessageBox.critical(None, "摄像头产测工具启动失败", str(exc))
 
     if result != QDialog.Accepted or not startup_dialog.selected_mode:
         logger.info("用户取消选择，程序退出")

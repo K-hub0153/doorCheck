@@ -1,6 +1,6 @@
 # 智能设备产测工具
 
-统一入口，提供主控设备、智能门控、智能室内/室外音箱产测、音箱序列号比对、扫码打印和 POS 整机产测工具。
+统一入口，提供主控设备、智能门控、智能室内/室外音箱产测、音箱序列号比对、扫码打印、POS 整机产测和摄像头产测工具。
 
 | 工具 | 主要功能 |
 | --- | --- |
@@ -10,6 +10,45 @@
 | 音箱序列号比对 | 自动发现室内/室外音箱，核对设备 SN、机身 SN 与彩盒贴纸 SN |
 | 扫码打印 | 扫码解析与标签打印 |
 | 主控老化 | 独立设备老化、批量调度、MySQL 集中存储与报告查看 |
+| 摄像头 | 从首页直接启动独立的 Qt 6 CameraTester，保留原有的设备登录、预览、检测和标签打印流程 |
+
+## 摄像头产测
+
+直接运行 `build.py` 默认从 GitLab 获取 [CameraTester 的 dev_20261211 分支](https://gitlab.vdian.net/laicunli/cameraTester/tree/dev_20261211)，编译 C++ 程序并打包主工具。只有构建机需要 Git 和编译环境。
+
+可在 `build.py` 顶部修改默认配置。
+
+| 设置 | 用途 |
+| --- | --- |
+| `CAMERA_ENABLED` | 默认 `True`，改为 `False` 即可跳过默认摄像头编译 |
+| `CAMERA_BRANCH` | 要编译的分支，默认 `dev_20261211` |
+| `CAMERA_REPO` | 默认使用 GitLab SSH，需要仓库读取权限。离线打包可改为本地 Git 仓库路径 |
+| `CAMERA_LOCAL_DIR` | 默认在 `~/IdeaProjects/cameraTester` 复用已有 Git 对象和 macOS 编译依赖，远端构建仍以 GitLab 上的分支为准 |
+
+```bash
+# 激活项目 Python 环境后，直接打包
+python build.py
+
+# 临时指定分支
+python build.py --camera-branch dev_20261211
+
+# 使用本机仓库该分支已提交的代码，适合离线打包
+python build.py --camera-branch dev_20261211 --camera-repo ~/IdeaProjects/cameraTester
+
+# 只编译摄像头，然后从源码首页点「摄像头产测工具」
+python build.py --camera-only --camera-repo ~/IdeaProjects/cameraTester
+python main.py
+```
+
+命令行指定 `--camera-branch`、`--camera-repo` 或 `--camera-only` 都会启用摄像头编译，并优先使用命令行指定的值。以本机仓库为来源时不会拉取远端更新、切换当前分支或带入未提交的改动。构建日志及摄像头资源目录的 `version.json` 记录分支和实际提交号。指定分支不存在或编译失败时，构建会停止。
+
+构建需要 CMake 3.20+、C++17 编译器以及带有对应 SDK 和资源的摄像头分支。
+
+- **macOS** 使用 Xcode 命令行工具、摄像头仓库自带的 Qt 6，以及匹配目标架构的 FFmpeg 6 和 libqrencode。可以通过 `CMAKE_PREFIX_PATH` 指定这两个库的安装前缀。使用本机仓库时也会查找其中的 `build-ui/deps/local`。集成版默认构建当前架构，显式传入 `--macos-arch both` 时需同时准备两种架构的依赖。DMG 中的主应用已内置摄像头程序。
+- **Windows x64** 把与 Qt 6.5.3 匹配的 MinGW-w64 的 `g++` 和 `mingw32-make` 加入 PATH。脚本使用摄像头仓库的 Qt、FFmpeg 和 qrencode，并运行 `windeployqt`。分发时保留主程序旁完整的 `camera/`、`config/` 和 `certs/`。
+- **Linux** 由系统提供 Qt 6、SQLite 插件、FFmpeg 和 libqrencode，编译机还需对应开发包。保留主程序旁的 `camera/` 目录。
+
+macOS 构建只在临时检出的 C++ 文件中调整配置、字体和截图等路径。安装版运行目录为 `~/Library/Application Support/Weidian/DeviceFactoryTool/camera/`，源码调试使用 `dist/<架构>/camera/runtime/`。首次启动复制默认 JSON 配置，后续保留工位配置。Windows 和 Linux 使用摄像头程序所在目录，需有写权限。
 
 ## POS 整机产测
 
@@ -63,8 +102,9 @@ ADB 可以同时连接多台 POS。`adb devices -l` 会列出所有设备，执�
 
 ```text
 doorCheck/
-├── main.py                         # 四种产测模式的统一入口
+├── main.py                         # 产测模式的统一入口
 ├── build.py                        # 统一打包脚本
+├── tools/build_camera.py           # CameraTester 分支检出、编译和依赖部署
 ├── requirements.txt                # Python 依赖
 ├── config/
 │   ├── config.yaml                 # 门控、音箱配置及应用版本
