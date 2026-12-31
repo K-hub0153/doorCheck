@@ -4,6 +4,8 @@ import os
 import plistlib
 import shutil
 import subprocess
+import sys
+import sysconfig
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +19,122 @@ class CameraToolError(RuntimeError):
     """The requested camera build or package cannot be used."""
 
 
-def checkout(repo, branch, source, system, local_dir=None, *, use_windows_script=False):
+WINDOWS_TOOLS = Path(__file__).resolve().parents[1] / '.build-envs' / 'camera-win'
+
+
+def windows_tool_dirs(repo):
+    """Include the tool paths Qt Creator used, even if PyCharm did not inherit them."""
+    if repo and repo.is_dir():
+        for pattern in ('build*/CMakeCache.txt', 'build*/*/CMakeCache.txt',
+                        'cmake-build-*/CMakeCache.txt', 'out/build/*/CMakeCache.txt'):
+            for cache in repo.glob(pattern):
+                for line in cache.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if line.startswith(('CMAKE_COMMAND:', 'CMAKE_CXX_COMPILER:', 'CMAKE_MAKE_PROGRAM:')):
+                        tool = Path(line.partition('=')[2])
+                        if tool.is_absolute() and tool.is_file():
+                            yield tool.parent
+    yield WINDOWS_TOOLS / 'Lib/site-packages/cmake/data/bin'
+    yield WINDOWS_TOOLS / 'mingw64/bin'
+    yield Path(sysconfig.get_path('scripts'))
+    yield Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'CMake/bin'
+    for root in (WINDOWS_TOOLS / 'Tools', Path.home() / 'Qt/Tools', Path('C:/Qt/Tools'),
+                 Path('D:/Qt/Tools')):
+        yield root / 'CMake_64/bin'
+        yield root / 'Ninja'
+        yield root / 'mingw1120_64/bin'
+        yield from sorted(root.glob('mingw*_64/bin'), reverse=True)
+    yield from map(Path, ('C:/msys64/mingw64/bin', 'C:/msys64/ucrt64/bin',
+                          'C:/mingw64/bin', 'D:/mingw64/bin'))
+
+
+def find_windows_tools(repo):
+    dirs = list(dict.fromkeys(windows_tool_dirs(repo)))
+
+    def candidates(name):
+        for folder in dirs:
+            if (folder / name).is_file():
+                yield folder / name
+        found = shutil.which(name)
+        if found:
+            yield Path(found)
+
+    def probe(exe, flag):
+        try:
+            return subprocess.check_output([exe, flag], stderr=subprocess.STDOUT, text=True,
+                                           errors='replace', timeout=10).strip()
+        except (OSError, subprocess.SubprocessError):
+            return ''
+
+    cmake = compiler = make = None
+    for exe in candidates('cmake.exe'):
+        version = probe(exe, '--version').split()
+        if version[:2] == ['cmake', 'version'] and len(version) >= 3:
+            numbers = version[2].split('.')[:2]
+            if all(n.isdigit() for n in numbers) and tuple(map(int, numbers)) >= (3, 20):
+                cmake = exe
+                break
+    for exe in candidates('g++.exe'):
+        if not (exe.parent / 'windres.exe').is_file():
+            continue
+        if not probe(exe, '-dumpmachine').startswith('x86_64-w64-mingw32'):
+            continue
+        make = exe.parent / 'mingw32-make.exe'
+        if not make.is_file():
+            make = next(candidates('ninja.exe'), None) or next(candidates('mingw32-make.exe'), None)
+        if make:
+            compiler = exe
+            break
+    return cmake, compiler, make
+
+
+def prepare_windows_tools(need_cmake, need_mingw):
+    """Install only missing build tools in a private environment outside build/."""
+    python = WINDOWS_TOOLS / 'Scripts/python.exe'
+    packages = []
+    if need_cmake:
+        packages.append('cmake>=3.20,<4')
+    if need_mingw:
+        packages.append('aqtinstall>=3.1,<4')
+    print(f'正在 {WINDOWS_TOOLS} 内准备 Windows 编译工具：{packages}', flush=True)
+    try:
+        if not python.is_file():
+            subprocess.run([sys.executable, '-m', 'venv', WINDOWS_TOOLS], check=True)
+        subprocess.run([python, '-m', 'pip', 'install', *packages], check=True)
+        if need_mingw:
+            # Qt's tools_mingw90 package contains GCC 11.2.0, matching Qt 6.5.3.
+            subprocess.run([python, '-m', 'aqt', 'install-tool', 'windows', 'desktop',
+                            'tools_mingw90', 'qt.tools.win64_mingw900', '--outputdir', WINDOWS_TOOLS],
+                           cwd=WINDOWS_TOOLS, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CameraToolError(f'项目内准备 Windows 编译工具失败：{exc}。'
+                              '可将已有工具的 bin 目录加入 PyCharm 的 PATH，或配置 CAMERA_WINDOWS_PACKAGE。') from exc
+
+
+def windows_environment(repo, auto_setup):
+    cmake, compiler, make = find_windows_tools(repo)
+    if auto_setup and not (cmake and compiler):
+        prepare_windows_tools(not cmake, not compiler)
+        cmake, compiler, make = find_windows_tools(repo)
+    if not (cmake and compiler):
+        missing = []
+        if not cmake:
+            missing.append('CMake 3.20+')
+        if not compiler:
+            missing.append('64 位 MinGW-w64（g++、windres 和 mingw32-make 或 Ninja）')
+        raise CameraToolError('找不到可用的 ' + '、'.join(missing) +
+                              '。请检查 PyCharm 的 PATH 或设置 CAMERA_WINDOWS_PACKAGE。')
+    generator = 'Ninja' if make.name.lower() == 'ninja.exe' else 'MinGW Makefiles'
+    print(f'Windows 原生编译：{cmake}\nC++：{compiler}\n{generator}：{make}', flush=True)
+    env = os.environ.copy()
+    env['PATH'] = os.pathsep.join([str(compiler.parent), str(make.parent), str(cmake.parent),
+                                   env.get('PATH', '')])
+    args = ['-G', generator, f'-DCMAKE_MAKE_PROGRAM={make.as_posix()}',
+            f'-DCMAKE_CXX_COMPILER={compiler.as_posix()}',
+            f'-DCMAKE_RC_COMPILER={compiler.parent.as_posix()}/windres.exe']
+    return cmake, env, args
+
+
+def checkout(repo, branch, source, system, local_dir=None):
     subprocess.run(['git', 'check-ref-format', 'refs/heads/' + branch], check=True)
     # The repository contains two large Qt SDKs. Only populate the target SDK.
     local = Path(repo).is_dir()
@@ -54,11 +171,7 @@ def checkout(repo, branch, source, system, local_dir=None, *, use_windows_script
     if system == 'Darwin':
         files.append('qt-windows/*/macos/*')
     elif system == 'Windows':
-        if use_windows_script:
-            # The script owns the build and may consume additional SDKs and scripts.
-            files = ['.']
-        else:
-            files.extend(['app.rc', 'ffmpeg-windows', 'qrencode-windows', 'qt-windows/*/mingw_64/*'])
+        files.extend(['app.rc', 'ffmpeg-windows', 'qrencode-windows', 'qt-windows/*/mingw_64/*'])
     subprocess.run(['git', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true',
                     'checkout', commit, '--', *files], cwd=source, check=True)
     print(f'CameraTester {branch} @ {commit}', flush=True)
@@ -96,12 +209,15 @@ def configure(source, system, arch, repo, local_dir=None):
         qt = next((source / 'qt-windows').glob('*/mingw_64'))
         qr = source / 'qrencode-windows/mingw64'
         # The repository ships the DLL without an import library. MinGW links it directly.
-        args += ['-G', 'MinGW Makefiles', f'-DCMAKE_PREFIX_PATH={qt.as_posix()}',
+        args += [f'-DQt6_DIR={qt.as_posix()}/lib/cmake/Qt6', f'-DCMAKE_PREFIX_PATH={qt.as_posix()}',
                  f'-DQRENCODE_INCLUDE_DIR={qr.as_posix()}/include',
                  f'-DQRENCODE_LIBRARY={qr.as_posix()}/bin/libqrencode.dll',
                  f'-DFFMPEG_INCLUDE_DIR={source.as_posix()}/ffmpeg-windows/include']
         for lib in ('avformat', 'avcodec', 'avutil', 'swscale', 'swresample'):
-            args.append(f'-DFFMPEG_LIB{lib.upper()}={source.as_posix()}/ffmpeg-windows/lib/{lib}.lib')
+            library = source / 'ffmpeg-windows/lib' / f'lib{lib}.dll.a'
+            if not library.is_file():
+                library = library.with_name(f'{lib}.lib')
+            args.append(f'-DFFMPEG_LIB{lib.upper()}={library.as_posix()}')
     else:
         qt = None
     return args, qt
@@ -127,9 +243,21 @@ def deploy_mac(binary, qt, output):
     return resources
 
 
-def deploy_windows(binary, qt, source, output):
+def deploy_windows(binary, qt, source, output, env):
     exe = shutil.copy2(binary, output)
-    subprocess.run([qt / 'bin/windeployqt.exe', '--release', '--compiler-runtime', exe], check=True)
+    compiler_bin = Path(env['PATH'].split(os.pathsep)[0])
+    deploy_env = dict(env, PATH=str(qt / 'bin') + os.pathsep + env['PATH'])
+    subprocess.run([qt / 'bin/windeployqt.exe', '--release', '--compiler-runtime', exe],
+                   check=True, env=deploy_env)
+    # Some windeployqt releases leave compiler libraries and SQL drivers out.
+    for name in ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'):
+        if not (output / name).is_file():
+            dll = compiler_bin / name
+            shutil.copy2(dll if dll.is_file() else qt / 'bin' / name, output)
+    for plugin in ('imageformats/qico.dll', 'sqldrivers/qsqlite.dll'):
+        if not (output / plugin).is_file():
+            (output / plugin).parent.mkdir(exist_ok=True)
+            shutil.copy2(qt / 'plugins' / plugin, output / plugin)
     for dll in (source / 'ffmpeg-windows/bin').glob('*.dll'):
         shutil.copy2(dll, output)
     shutil.copy2(source / 'qrencode-windows/mingw64/bin/libqrencode.dll', output)
@@ -145,51 +273,6 @@ def verify_windows_package(folder):
     missing = [name for name in required if not any(p.is_file() for p in folder.glob(name))]
     if missing:
         raise CameraToolError('摄像头 Windows 包缺少文件：' + '、'.join(missing))
-
-
-def find_windows_bash(configured):
-    if configured:
-        if not Path(configured).is_file():
-            raise CameraToolError(f'CAMERA_WINDOWS_BASH 路径无效：{configured}')
-        return str(configured)
-    bash = shutil.which('bash')
-    if bash:
-        return bash
-    git = shutil.which('git')
-    if git:
-        # Git for Windows usually exposes only Git/cmd on PyCharm's PATH.
-        candidate = Path(git).parent.parent / 'bin/bash.exe'
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
-def rebuild_windows(source, bash, local_dir):
-    script = source / 'rebuild-win.sh'
-    if not script.is_file():
-        raise CameraToolError('当前分支没有 rebuild-win.sh，请检查摄像头分支。')
-    for path in (script, source / 'build-win-cross.sh'):
-        if path.is_file():
-            path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n'))
-    # The upstream script links this import library, which is ignored by Git.
-    qr = Path('qrencode-windows/mingw64/lib/libqrencode.dll.a')
-    if local_dir and (local_dir / qr).is_file() and not (source / qr).exists():
-        (source / qr).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_dir / qr, source / qr)
-    # Load the same tool paths as a login shell. Keep Git Bash in the isolated checkout.
-    env = dict(os.environ, CHERE_INVOKING='1')
-    print(f'执行 {bash} --login -e ./rebuild-win.sh，工作目录：{source}', flush=True)
-    try:
-        subprocess.run([bash, '--login', '-e', './rebuild-win.sh'], cwd=source, env=env, check=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        raise CameraToolError(
-            f'rebuild-win.sh 执行失败：{exc}。请核对上面的脚本输出，'
-            '可设置 CAMERA_WINDOWS_BASH 为单独编译时的 bash.exe 完整路径，'
-            '或设置 CAMERA_WINDOWS_PACKAGE 为该脚本已生成的 dist-win.zip 或 dist-win。'
-        ) from exc
-    folder = source / 'dist-win'
-    verify_windows_package(folder)
-    return folder
 
 
 def import_windows_package(package, destination, branch, temp):
@@ -222,38 +305,30 @@ def import_windows_package(package, destination, branch, temp):
 
 
 def build_camera(repo, branch, system, arch, build_dir, destination, local_dir=None,
-                 windows_bash=None, windows_package=None):
+                 windows_auto_setup=True, windows_package=None):
     build_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=build_dir) as temp:
         source = Path(temp) / 'src'
         build = Path(temp) / 'build'
-        bash = None
+        cmake, env, extra = 'cmake', None, []
         if system == 'Windows':
             if windows_package:
                 import_windows_package(Path(windows_package), destination, branch, Path(temp))
                 return
-            bash = find_windows_bash(windows_bash)
-            if not bash and not shutil.which('cmake'):
-                raise CameraToolError('请在 build.py 的 CAMERA_WINDOWS_BASH 中填写单独编译时使用的 bash.exe 路径。')
-        commit = checkout(repo, branch, source, system, local_dir, use_windows_script=bool(bash))
-        if bash:
             root = Path(repo) if Path(repo).is_dir() else local_dir
-            output = rebuild_windows(source, bash, root)
-            (output / 'version.json').write_text(
-                json.dumps(dict(branch=branch, commit=commit), indent=2), encoding='utf-8')
-            shutil.copytree(output, destination, dirs_exist_ok=True)
-            return
+            cmake, env, extra = windows_environment(root, windows_auto_setup)
+        commit = checkout(repo, branch, source, system, local_dir)
         args, qt = configure(source, system, arch, repo, local_dir)
-        subprocess.run(['cmake', '-S', source, '-B', build, *args], check=True)
-        subprocess.run(['cmake', '--build', build, '--config', 'Release', '--target',
-                        'CameraTester', '--parallel', str(os.cpu_count() or 2)], check=True)
+        subprocess.run([cmake, '-S', source, '-B', build, *extra, *args], check=True, env=env)
+        subprocess.run([cmake, '--build', build, '--config', 'Release', '--target',
+                        'CameraTester', '--parallel', str(os.cpu_count() or 2)], check=True, env=env)
         output = Path(temp) / 'camera'
         output.mkdir()
         resources = output
         if system == 'Darwin':
             resources = deploy_mac(build / 'CameraTester', qt, output)
         elif system == 'Windows':
-            deploy_windows(build / 'CameraTester.exe', qt, source, output)
+            deploy_windows(build / 'CameraTester.exe', qt, source, output, env)
         else:
             shutil.copy2(build / 'CameraTester', output)
         for name in ('config.json', 'label_config.json'):

@@ -21,8 +21,8 @@ from tools.build_camera import CameraCheckoutError, CameraToolError, build_camer
 # 摄像头打包配置。直接运行本脚本即生效，命令行参数可临时覆盖。
 CAMERA_ENABLED = True  # 改为 False 可关闭默认编译
 CAMERA_BRANCH = 'dev_20261211'
-# Windows 默认使用 Bash 执行摄像头仓库的 rebuild-win.sh。
-CAMERA_WINDOWS_BASH = None  # 可填写单独编译时使用的 bash.exe 完整路径
+# Windows 用本机 CMake 和 64 位 MinGW，找不到时在项目 .build-envs 内准备工具。
+CAMERA_WINDOWS_AUTO_SETUP = True  # 离线构建可关闭自动下载
 CAMERA_WINDOWS_PACKAGE = None  # 仅需复用成品时填写 dist-win.zip 或 dist-win 目录
 # Windows 直接编译本地分支，其他平台从 GitLab 拉取并复用本地依赖。
 CAMERA_LOCAL_DIR = (
@@ -615,7 +615,8 @@ class BuildScript:
         target = self.dist_dir / 'camera'
         build_camera(self.camera_repo, self.camera_branch, self.system,
                      self.macos_arch, self.build_dir, target, CAMERA_LOCAL_DIR,
-                     windows_bash=CAMERA_WINDOWS_BASH, windows_package=CAMERA_WINDOWS_PACKAGE)
+                     windows_auto_setup=CAMERA_WINDOWS_AUTO_SETUP,
+                     windows_package=CAMERA_WINDOWS_PACKAGE)
         self.print_success(f'摄像头产测工具已生成: {target}')
 
     def build(self) -> bool:
