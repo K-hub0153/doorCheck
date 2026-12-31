@@ -270,21 +270,42 @@ def deploy_mac(binary, qt, output):
     return resources
 
 
+WINDOWS_QT_DLLS = ('Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Sql.dll', 'Qt6Network.dll',
+                   'Qt6Multimedia.dll', 'Qt6MultimediaWidgets.dll', 'Qt6PrintSupport.dll')
+WINDOWS_QT_PLUGINS = ('platforms/qwindows.dll', 'sqldrivers/qsqlite.dll', 'imageformats/qico.dll')
+MINGW_DLLS = ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll')
+
+
 def deploy_windows(binary, qt, source, output, env):
-    exe = shutil.copy2(binary, output)
+    # The bundled SDK can contain qwindows.dll even when windeployqt cannot discover it.
+    print(f'从编译使用的 Qt SDK 部署 Windows 运行库和插件：{qt}', flush=True)
+    shutil.copy2(binary, output)
     compiler_bin = Path(env['PATH'].split(os.pathsep)[0])
-    deploy_env = dict(env, PATH=str(qt / 'bin') + os.pathsep + env['PATH'])
-    subprocess.run([qt / 'bin/windeployqt.exe', '--release', '--compiler-runtime', exe],
-                   check=True, env=deploy_env)
-    # Some windeployqt releases leave compiler libraries and SQL drivers out.
-    for name in ('libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'):
-        if not (output / name).is_file():
-            dll = compiler_bin / name
-            shutil.copy2(dll if dll.is_file() else qt / 'bin' / name, output)
-    for plugin in ('imageformats/qico.dll', 'sqldrivers/qsqlite.dll'):
-        if not (output / plugin).is_file():
-            (output / plugin).parent.mkdir(exist_ok=True)
-            shutil.copy2(qt / 'plugins' / plugin, output / plugin)
+    plugins = qt / 'plugins'
+    files = {name: qt / 'bin' / name for name in WINDOWS_QT_DLLS}
+    files.update({name: plugins / name for name in WINDOWS_QT_PLUGINS})
+    for name in MINGW_DLLS:
+        dll = compiler_bin / name
+        files[name] = dll if dll.is_file() else qt / 'bin' / name
+    media = list(plugins.glob('multimedia/*mediaplugin.dll'))
+    for dll in media:
+        files[dll.relative_to(plugins).as_posix()] = dll
+    for name in ('imageformats/qjpeg.dll', 'tls/qschannelbackend.dll',
+                 'networkinformation/qnetworklistmanager.dll', 'styles/qwindowsvistastyle.dll'):
+        if (plugins / name).is_file():
+            files[name] = plugins / name
+
+    missing = [str(path) for path in files.values() if not path.is_file()]
+    if not media:
+        missing.append(str(plugins / 'multimedia/*mediaplugin.dll'))
+    if missing:
+        raise CameraToolError('摄像头 Windows 运行库或插件缺失：' + '、'.join(missing))
+
+    for name, dll in files.items():
+        target = output / name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copy2(dll, target)
+    (output / 'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=.\n', encoding='utf-8')
     for dll in (source / 'ffmpeg-windows/bin').glob('*.dll'):
         shutil.copy2(dll, output)
     shutil.copy2(source / 'qrencode-windows/mingw64/bin/libqrencode.dll', output)
@@ -292,10 +313,8 @@ def deploy_windows(binary, qt, source, output, env):
 
 def verify_windows_package(folder):
     required = ('CameraTester.exe', 'config.json', 'label_config.json', 'data/fonts/FZLanTingYuanS.ttf',
-                'data/sn_blank_template.png', 'platforms/qwindows.dll', 'sqldrivers/qsqlite.dll',
-                'imageformats/qico.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Sql.dll',
-                'Qt6Network.dll', 'Qt6Multimedia.dll', 'Qt6MultimediaWidgets.dll', 'Qt6PrintSupport.dll',
-                'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll', 'libqrencode.dll',
+                'data/sn_blank_template.png', *WINDOWS_QT_PLUGINS, *WINDOWS_QT_DLLS, *MINGW_DLLS,
+                'libqrencode.dll',
                 'avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll')
     missing = [name for name in required if not any(p.is_file() for p in folder.glob(name))]
     if missing:

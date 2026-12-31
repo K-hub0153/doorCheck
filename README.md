@@ -44,7 +44,7 @@ python main.py
 
 命令行指定 `--camera-branch`、`--camera-repo` 或 `--camera-only` 都会启用摄像头编译，并优先使用命令行指定的值。以本机仓库为来源时不会拉取远端更新、切换当前分支或带入未提交的改动。构建日志及摄像头资源目录的 `version.json` 记录分支和实际提交号。指定分支不存在或编译失败时，构建会停止。
 
-Windows 默认从本地分支检出临时副本，通过原生 CMake 和 64 位 MinGW 编译，使用仓库自带的 Qt 6.5.3、FFmpeg 和 qrencode。编译后调用 `windeployqt.exe`，检查主程序、Qt 插件、DLL、配置和字体，再复制到主程序旁的 `dist/camera/`。可在 PowerShell 中检查本地分支对应的提交。
+Windows 默认从本地分支检出临时副本，通过原生 CMake 和 64 位 MinGW 编译，使用仓库自带的 Qt 6.5.3、FFmpeg 和 qrencode。编译后直接从同一套 Qt SDK 复制运行库和插件，生成 `qt.conf`，让 CameraTester 从自身目录加载 `platforms/qwindows.dll` 等插件。脚本检查主程序、Qt 插件、DLL、配置和字体后，再复制到主程序旁的 `dist/camera/`。可在 PowerShell 中检查本地分支对应的提交。
 
 ```powershell
 git -C "C:\Users\weidian\cameraTester" log -1 --oneline refs/heads/dev_20261211
