@@ -16,11 +16,14 @@ import plistlib
 from pathlib import Path
 from typing import Optional, List, Tuple
 
-from tools.build_camera import CameraCheckoutError, build_camera
+from tools.build_camera import CameraCheckoutError, CameraToolError, build_camera
 
 # 摄像头打包配置。直接运行本脚本即生效，命令行参数可临时覆盖。
 CAMERA_ENABLED = True  # 改为 False 可关闭默认编译
 CAMERA_BRANCH = 'dev_20261211'
+# Windows 默认使用 Bash 执行摄像头仓库的 rebuild-win.sh。
+CAMERA_WINDOWS_BASH = None  # 可填写单独编译时使用的 bash.exe 完整路径
+CAMERA_WINDOWS_PACKAGE = None  # 仅需复用成品时填写 dist-win.zip 或 dist-win 目录
 # Windows 直接编译本地分支，其他平台从 GitLab 拉取并复用本地依赖。
 CAMERA_LOCAL_DIR = (
     Path(r'C:\Users\weidian\cameraTester') if platform.system() == 'Windows'
@@ -611,7 +614,8 @@ class BuildScript:
         self.print_header(f'编译摄像头产测工具 ({self.camera_branch})')
         target = self.dist_dir / 'camera'
         build_camera(self.camera_repo, self.camera_branch, self.system,
-                     self.macos_arch, self.build_dir, target, CAMERA_LOCAL_DIR)
+                     self.macos_arch, self.build_dir, target, CAMERA_LOCAL_DIR,
+                     windows_bash=CAMERA_WINDOWS_BASH, windows_package=CAMERA_WINDOWS_PACKAGE)
         self.print_success(f'摄像头产测工具已生成: {target}')
 
     def build(self) -> bool:
@@ -739,6 +743,9 @@ def main():
             else:
                 success = builder.build()
         sys.exit(0 if success else 1)
+    except CameraToolError as exc:
+        print(f'摄像头构建失败：{exc}', file=sys.stderr)
+        sys.exit(1)
     except CameraCheckoutError as exc:
         print(f'摄像头源码获取失败：{exc}', file=sys.stderr)
         sys.exit(1)

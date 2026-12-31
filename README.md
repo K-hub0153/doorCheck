@@ -24,6 +24,8 @@
 | `CAMERA_BRANCH` | 要编译的分支，默认 `dev_20261211` |
 | `CAMERA_REPO` | Windows 默认指向 `CAMERA_LOCAL_DIR`，macOS 和 Linux 默认使用 GitLab SSH |
 | `CAMERA_LOCAL_DIR` | Windows 默认使用 `C:\Users\weidian\cameraTester`。其他平台在 `~/IdeaProjects/cameraTester` 复用已有 Git 对象和 macOS 编译依赖 |
+| `CAMERA_WINDOWS_BASH` | 默认查找 PATH、Git for Windows 中的 Bash。也可指定单独编译成功时使用的 `bash.exe` 完整路径 |
+| `CAMERA_WINDOWS_PACKAGE` | 默认 `None`，执行构建。填入现有 `dist-win.zip` 或 `dist-win` 目录的绝对路径后跳过源码编译 |
 
 ```bash
 # 激活项目 Python 环境后，直接打包
@@ -42,16 +44,18 @@ python main.py
 
 命令行指定 `--camera-branch`、`--camera-repo` 或 `--camera-only` 都会启用摄像头编译，并优先使用命令行指定的值。以本机仓库为来源时不会拉取远端更新、切换当前分支或带入未提交的改动。构建日志及摄像头资源目录的 `version.json` 记录分支和实际提交号。指定分支不存在或编译失败时，构建会停止。
 
-Windows 默认构建无需登录 GitLab。可在 PowerShell 中检查本地分支对应的提交。
+Windows 默认从本地分支单独检出临时副本，用 Bash 执行其中的 `rebuild-win.sh`。脚本失败会停止打包，不会取用旧的 `dist-win`。脚本成功后会检查可执行文件、Qt 插件、DLL、配置和字体，复制到主程序旁的 `dist/camera/`。可在 PowerShell 中检查本地分支对应的提交。
 
 ```powershell
 git -C "C:\Users\weidian\cameraTester" log -1 --oneline refs/heads/dev_20261211
 ```
 
+当前 `dev_20261211` 的 `rebuild-win.sh` 调用 `build-win-cross.sh`，该脚本使用 Homebrew、macOS 版 Qt 工具和 MinGW 交叉编译器，并会执行依赖安装。仅有 Git Bash 无法提供这些工具。若 Windows 打包机不能运行这套脚本，可在 `build.py` 中指定已有产物，例如 `CAMERA_WINDOWS_PACKAGE = r"C:\Users\weidian\cameraTester\dist-win.zip"`。原始包未附带 `version.json` 时需自行确认对应的分支。
+
 构建需要 CMake 3.20+、C++17 编译器以及带有对应 SDK 和资源的摄像头分支。
 
 - **macOS** 使用 Xcode 命令行工具、摄像头仓库自带的 Qt 6，以及匹配目标架构的 FFmpeg 6 和 libqrencode。可以通过 `CMAKE_PREFIX_PATH` 指定这两个库的安装前缀。使用本机仓库时也会查找其中的 `build-ui/deps/local`。集成版默认构建当前架构，显式传入 `--macos-arch both` 时需同时准备两种架构的依赖。DMG 中的主应用已内置摄像头程序。
-- **Windows x64** 把与 Qt 6.5.3 匹配的 MinGW-w64 的 `g++` 和 `mingw32-make` 加入 PATH。脚本使用摄像头仓库的 Qt、FFmpeg 和 qrencode，并运行 `windeployqt`。分发时保留主程序旁完整的 `camera/`、`config/` 和 `certs/`。
+- **Windows x64** 未找到 Bash 但能找到 CMake 时，沿用原生构建流程，需要与 Qt 6.5.3 匹配的 MinGW-w64、`mingw32-make` 和仓库中的 Qt SDK。分发时保留主程序旁完整的 `camera/`、`config/` 和 `certs/`。
 - **Linux** 由系统提供 Qt 6、SQLite 插件、FFmpeg 和 libqrencode，编译机还需对应开发包。保留主程序旁的 `camera/` 目录。
 
 macOS 构建只在临时检出的 C++ 文件中调整配置、字体和截图等路径。安装版运行目录为 `~/Library/Application Support/Weidian/DeviceFactoryTool/camera/`，源码调试使用 `dist/<架构>/camera/runtime/`。首次启动复制默认 JSON 配置，后续保留工位配置。Windows 和 Linux 使用摄像头程序所在目录，需有写权限。

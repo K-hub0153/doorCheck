@@ -4,6 +4,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,7 +13,11 @@ class CameraCheckoutError(RuntimeError):
     """Git has already printed the underlying error to the build console."""
 
 
-def checkout(repo, branch, source, system, local_dir=None):
+class CameraToolError(RuntimeError):
+    """The requested camera build or package cannot be used."""
+
+
+def checkout(repo, branch, source, system, local_dir=None, *, use_windows_script=False):
     subprocess.run(['git', 'check-ref-format', 'refs/heads/' + branch], check=True)
     # The repository contains two large Qt SDKs. Only populate the target SDK.
     local = Path(repo).is_dir()
@@ -49,8 +54,13 @@ def checkout(repo, branch, source, system, local_dir=None):
     if system == 'Darwin':
         files.append('qt-windows/*/macos/*')
     elif system == 'Windows':
-        files.extend(['app.rc', 'ffmpeg-windows', 'qrencode-windows', 'qt-windows/*/mingw_64/*'])
-    subprocess.run(['git', 'checkout', commit, '--', *files], cwd=source, check=True)
+        if use_windows_script:
+            # The script owns the build and may consume additional SDKs and scripts.
+            files = ['.']
+        else:
+            files.extend(['app.rc', 'ffmpeg-windows', 'qrencode-windows', 'qt-windows/*/mingw_64/*'])
+    subprocess.run(['git', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true',
+                    'checkout', commit, '--', *files], cwd=source, check=True)
     print(f'CameraTester {branch} @ {commit}', flush=True)
     return commit
 
@@ -123,18 +133,116 @@ def deploy_windows(binary, qt, source, output):
     for dll in (source / 'ffmpeg-windows/bin').glob('*.dll'):
         shutil.copy2(dll, output)
     shutil.copy2(source / 'qrencode-windows/mingw64/bin/libqrencode.dll', output)
-    for name in ('platforms/qwindows.dll', 'sqldrivers/qsqlite.dll', 'imageformats/qico.dll',
-                 'Qt6Multimedia.dll', 'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'):
-        if not (output / name).is_file():
-            raise RuntimeError(f'CameraTester 缺少运行库 {name}')
 
 
-def build_camera(repo, branch, system, arch, build_dir, destination, local_dir=None):
+def verify_windows_package(folder):
+    required = ('CameraTester.exe', 'config.json', 'label_config.json', 'data/fonts/FZLanTingYuanS.ttf',
+                'data/sn_blank_template.png', 'platforms/qwindows.dll', 'sqldrivers/qsqlite.dll',
+                'imageformats/qico.dll', 'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Sql.dll',
+                'Qt6Network.dll', 'Qt6Multimedia.dll', 'Qt6MultimediaWidgets.dll', 'Qt6PrintSupport.dll',
+                'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll', 'libqrencode.dll',
+                'avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swscale-*.dll', 'swresample-*.dll')
+    missing = [name for name in required if not any(p.is_file() for p in folder.glob(name))]
+    if missing:
+        raise CameraToolError('摄像头 Windows 包缺少文件：' + '、'.join(missing))
+
+
+def find_windows_bash(configured):
+    if configured:
+        if not Path(configured).is_file():
+            raise CameraToolError(f'CAMERA_WINDOWS_BASH 路径无效：{configured}')
+        return str(configured)
+    bash = shutil.which('bash')
+    if bash:
+        return bash
+    git = shutil.which('git')
+    if git:
+        # Git for Windows usually exposes only Git/cmd on PyCharm's PATH.
+        candidate = Path(git).parent.parent / 'bin/bash.exe'
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def rebuild_windows(source, bash, local_dir):
+    script = source / 'rebuild-win.sh'
+    if not script.is_file():
+        raise CameraToolError('当前分支没有 rebuild-win.sh，请检查摄像头分支。')
+    for path in (script, source / 'build-win-cross.sh'):
+        if path.is_file():
+            path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n'))
+    # The upstream script links this import library, which is ignored by Git.
+    qr = Path('qrencode-windows/mingw64/lib/libqrencode.dll.a')
+    if local_dir and (local_dir / qr).is_file() and not (source / qr).exists():
+        (source / qr).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local_dir / qr, source / qr)
+    # Load the same tool paths as a login shell. Keep Git Bash in the isolated checkout.
+    env = dict(os.environ, CHERE_INVOKING='1')
+    print(f'执行 {bash} --login -e ./rebuild-win.sh，工作目录：{source}', flush=True)
+    try:
+        subprocess.run([bash, '--login', '-e', './rebuild-win.sh'], cwd=source, env=env, check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CameraToolError(
+            f'rebuild-win.sh 执行失败：{exc}。请核对上面的脚本输出，'
+            '可设置 CAMERA_WINDOWS_BASH 为单独编译时的 bash.exe 完整路径，'
+            '或设置 CAMERA_WINDOWS_PACKAGE 为该脚本已生成的 dist-win.zip 或 dist-win。'
+        ) from exc
+    folder = source / 'dist-win'
+    verify_windows_package(folder)
+    return folder
+
+
+def import_windows_package(package, destination, branch, temp):
+    if not package.exists():
+        raise CameraToolError(f'找不到指定的摄像头 Windows 包：{package}')
+    print(f'使用 rebuild-win.sh 生成的摄像头包：{package}', flush=True)
+    folder = package
+    if package.is_file():
+        folder = temp / 'unpacked'
+        try:
+            with zipfile.ZipFile(package) as archive:
+                archive.extractall(folder)
+        except zipfile.BadZipFile as exc:
+            raise CameraToolError(f'无法读取摄像头压缩包：{package}') from exc
+        if (folder / 'dist-win').is_dir():
+            folder /= 'dist-win'
+    verify_windows_package(folder)
+    version = folder / 'version.json'
+    if version.is_file():
+        metadata = json.loads(version.read_text(encoding='utf-8'))
+        if metadata.get('branch') != branch:
+            raise CameraToolError(f'摄像头包分支与 {branch} 不一致，请重新生成。')
+        print(f"CameraTester {branch} @ {metadata.get('commit')}")
+    else:
+        print(f'注意：原始 dist-win 包没有版本记录，请确认来源分支是 {branch}。')
+    shutil.copytree(folder, destination, dirs_exist_ok=True)
+    if not version.is_file():
+        # An older integration build may have left its commit in this output directory.
+        (destination / 'version.json').unlink(missing_ok=True)
+
+
+def build_camera(repo, branch, system, arch, build_dir, destination, local_dir=None,
+                 windows_bash=None, windows_package=None):
     build_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=build_dir) as temp:
         source = Path(temp) / 'src'
         build = Path(temp) / 'build'
-        commit = checkout(repo, branch, source, system, local_dir)
+        bash = None
+        if system == 'Windows':
+            if windows_package:
+                import_windows_package(Path(windows_package), destination, branch, Path(temp))
+                return
+            bash = find_windows_bash(windows_bash)
+            if not bash and not shutil.which('cmake'):
+                raise CameraToolError('请在 build.py 的 CAMERA_WINDOWS_BASH 中填写单独编译时使用的 bash.exe 路径。')
+        commit = checkout(repo, branch, source, system, local_dir, use_windows_script=bool(bash))
+        if bash:
+            root = Path(repo) if Path(repo).is_dir() else local_dir
+            output = rebuild_windows(source, bash, root)
+            (output / 'version.json').write_text(
+                json.dumps(dict(branch=branch, commit=commit), indent=2), encoding='utf-8')
+            shutil.copytree(output, destination, dirs_exist_ok=True)
+            return
         args, qt = configure(source, system, arch, repo, local_dir)
         subprocess.run(['cmake', '-S', source, '-B', build, *args], check=True)
         subprocess.run(['cmake', '--build', build, '--config', 'Release', '--target',
@@ -153,6 +261,8 @@ def build_camera(repo, branch, system, arch, build_dir, destination, local_dir=N
         shutil.copytree(source / 'data', resources / 'data', ignore=shutil.ignore_patterns('*.py'))
         (resources / 'version.json').write_text(
             json.dumps(dict(branch=branch, commit=commit), indent=2), encoding='utf-8')
+        if system == 'Windows':
+            verify_windows_package(output)
         destination.mkdir(parents=True, exist_ok=True)
         if system == 'Darwin':
             subprocess.run(['codesign', '--force', '--deep', '--sign', '-',
