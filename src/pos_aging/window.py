@@ -1,6 +1,5 @@
 """POS aging station. Discovered devices and selection belong to this window only."""
 import shutil
-import sys
 from pathlib import Path
 from threading import Event
 
@@ -11,6 +10,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, Q
                              QProgressBar, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from src.utils.paths import get_app_dir
+from . import aging_apk_path
 from .config import ITEMS, MINUTES, load_plan, save_plan, selected_items
 from .controller import Controller, Task
 from .dialogs import ArchiveDialog, LoginDialog, PlanDialog
@@ -448,8 +448,7 @@ class AgingWindow(QMainWindow):
         dialog.deleteLater()
 
     def export_apk(self):
-        root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[2]))
-        apk = root / 'assets' / 'pos_aging' / 'pos-aging.apk'
+        apk = aging_apk_path()
         path, _ = QFileDialog.getSaveFileName(self, '导出 POS 整机老化 APK', apk.name, 'Android (*.apk)')
         if path:
             try:

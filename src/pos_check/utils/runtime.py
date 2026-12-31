@@ -4,6 +4,8 @@ import platform
 import sys
 from pathlib import Path
 
+from src.pos_aging import aging_apk_path
+
 
 def resources():
     return Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[3])) / 'assets' / 'pos_check'
@@ -19,7 +21,7 @@ def adb_path(system=None):
 
 
 def verify(system):
-    files = [resources() / 'pos.apk', resources() / 'ethernet.dex']
+    files = [resources() / 'pos.apk', resources() / 'ethernet.dex', aging_apk_path()]
     if system in ('Windows', 'Darwin'):
         adb = adb_path(system)
         files.append(adb)

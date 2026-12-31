@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+from src.pos_aging import aging_apk_path
 from ..utils.runtime import adb_path, resources
 from src.utils.logger import logger
 
@@ -262,6 +263,14 @@ class Device:
             self.shell('input', 'swipe', width // 2, height * start // 4,
                        width // 2, height * end // 4, 500)
         raise RuntimeError('霸屏切换失败，请在 POS 调试页检查“霸屏开关”')
+
+    def install_aging_apk(self):
+        apk = aging_apk_path()
+        if not apk.is_file() or not apk.stat().st_size:
+            raise RuntimeError('缺少 POS 老化安装包 pos-aging.apk，请检查工具安装目录。')
+        result = self.run('install', '-r', str(apk), timeout=60)
+        if 'Success' not in result.splitlines():
+            raise RuntimeError(result[:200] or 'ADB 未返回安装成功信息')
 
     def prepare(self):
         if self.locked():

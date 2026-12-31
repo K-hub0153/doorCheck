@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QHBoxLayout,
 from src.utils.logger import logger
 from src.utils.paths import get_app_dir
 from ..core.database import Store
-from ..core.device import WINDOWS, devices, discover_devices
+from ..core.device import WINDOWS, Device, devices, discover_devices
 from ..core.flow import STATIONS, TESTS
 from ..core.operations import print_and_record, submit_mes
 from ..utils.config import load_config, save_mes_station
@@ -94,20 +94,23 @@ class PosWindow(QMainWindow):
                 border: 1px solid #c9d5e3; background: white;}
             QPushButton:hover {background: #e1efff;}
             QPushButton#primary:enabled {background: #1767c4; color: white; font-weight: bold;}
+            QPushButton#aging:enabled {color: #125cac; border-color: #8db7e5;}
             QTableWidget {background: white; alternate-background-color: #f5f9fd;
                 border: 1px solid #d9e3ed; gridline-color: #e4ebf4;}
             QHeaderView::section {background: #e5eef8; padding: 8px; border: none;}
         """)
         self.station = Dropdown()
-        self.station.setMinimumWidth(180)
+        self.station.setMinimumWidth(170)
         for key, title in STATIONS.items():
             self.station.addItem(title, key)
         self.device = Dropdown()
         self.device.setMinimumWidth(270)
         self.refresh = button('刷新设备', self.discover)
+        self.aging_button = button('安装老化 APK', self.install_aging_apk)
+        self.aging_button.setObjectName('aging')
+        self.aging_button.setToolTip('仅安装到当前选中的 POS。已安装时直接覆盖，保留应用数据。')
         row(layout, QLabel('工序'), self.station, QLabel('POS 设备'), self.device, self.refresh,
-            button('批量测试', self.batch_begin), button('OTG 指引', self.guide),
-            button('历史记录', self.history))
+            self.aging_button, button('OTG 指引', self.guide))
 
         self.wifi_dialog = None
         self.wifi_config = self.cfg['wifi'].copy()
@@ -120,6 +123,7 @@ class PosWindow(QMainWindow):
         self.mes_button = button('凯木金 MES 配置', self.configure_mes)
         self.update_mes_button()
         self.screen_label = QLabel('屏幕切色')
+        self.screen_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.screen_mode = Dropdown()
         self.screen_mode.setMinimumWidth(180)
         self.screen_mode.addItem('自动切色', 'auto')
@@ -158,9 +162,11 @@ class PosWindow(QMainWindow):
         row(layout, self.scan, self.yes, self.no, self.clear)
         self.start = button('一键测试', lambda: self.begin())
         self.start.setObjectName('primary')
+        self.batch_button = button('批量测试', self.batch_begin)
         self.stop = button('停止并恢复', self.cancel)
         self.print_btn = button('打印标签', self.print_label)
-        row(layout, self.start, self.stop, self.print_btn)
+        row(layout, self.start, self.batch_button, self.stop, self.print_btn,
+            button('历史记录', self.history))
         self.statusBar().showMessage('产测数据 · 等待测试')
         self.station.currentIndexChanged.connect(self.selection_changed)
         self.device.currentIndexChanged.connect(self.selection_changed)
@@ -267,6 +273,7 @@ class PosWindow(QMainWindow):
         idle = not self.job and not self.refresh_pending and bool(self.device.currentData())
         self.start.setEnabled(idle)
         self.wifi_button.setEnabled(idle)
+        self.aging_button.setEnabled(idle)
         for action in self.actions.values():
             action.setEnabled(idle)
 
@@ -301,6 +308,7 @@ class PosWindow(QMainWindow):
                        self.mes_button, self.screen_mode, self.expected_version):
             widget.setEnabled(not running)
         self.update_start()
+        self.batch_button.setEnabled(not running or self.discovery_in_progress or self.refresh_pending)
         self.stop.setEnabled(running and isinstance(self.job, TestJob))
         current = bool(not running and self.report and self.report.serial == self.device.currentData()
                        and self.report.station == self.mode and self.report.passed)
@@ -385,6 +393,25 @@ class PosWindow(QMainWindow):
             message = 'ADB 已找到设备，正在等待连接就绪。请检查 OTG 和数据线。'
         logger.warning('POS ADB %s，%s', self.state.text(), message)
         self.prompt.setText(message + suffix)
+
+    def install_aging_apk(self):
+        serial = self.device.currentData()
+        if not serial or not self.aging_button.isEnabled():
+            return
+        self.prompt.setText(f'正在为 {serial} 安装 POS 老化 APK，请保持 USB 连接…')
+
+        def finished(job):
+            if not job.error:
+                self.prompt.setText(f'POS 老化 APK 安装成功 · {serial}')
+                return
+            detail = job.error
+            if 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' in detail:
+                detail = '应用签名不一致，请使用与已安装版本签名相同的老化 APK。'
+            elif 'INSTALL_FAILED_VERSION_DOWNGRADE' in detail:
+                detail = '设备上的版本更高，请更新工位的老化 APK。'
+            self.prompt.setText('POS 老化 APK 安装失败 · ' + detail)
+
+        self.launch(Job(Device(serial).install_aging_apk), finished)
 
     def version_changed(self, text):
         if (self.mode == 'functional' and self.report and 'VERSION' in self.report.items
@@ -699,7 +726,7 @@ class PosWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.job or self.upload or self.wifi_dialog or self.refresh_pending:
-            self.statusBar().showMessage('请先停止测试，或等待扫描和上传结束后关闭窗口。')
+            self.statusBar().showMessage('请先停止测试，或等待当前任务结束后关闭窗口。')
             event.ignore()
         else:
             self.timer.stop()
