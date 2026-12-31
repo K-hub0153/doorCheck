@@ -16,13 +16,20 @@ import plistlib
 from pathlib import Path
 from typing import Optional, List, Tuple
 
-from tools.build_camera import build_camera
+from tools.build_camera import CameraCheckoutError, build_camera
 
 # 摄像头打包配置。直接运行本脚本即生效，命令行参数可临时覆盖。
 CAMERA_ENABLED = True  # 改为 False 可关闭默认编译
 CAMERA_BRANCH = 'dev_20261211'
-CAMERA_REPO = 'ssh://git@gitlab.vdian.net:60022/laicunli/cameraTester.git'  # 也可填写本地 Git 仓库路径
-CAMERA_LOCAL_DIR = Path.home() / 'IdeaProjects' / 'cameraTester'  # 复用本机 Git 对象和 macOS 编译依赖
+# Windows 直接编译本地分支，其他平台从 GitLab 拉取并复用本地依赖。
+CAMERA_LOCAL_DIR = (
+    Path(r'C:\Users\weidian\cameraTester') if platform.system() == 'Windows'
+    else Path.home() / 'IdeaProjects' / 'cameraTester'
+)
+CAMERA_REPO = (
+    str(CAMERA_LOCAL_DIR) if platform.system() == 'Windows'
+    else 'ssh://git@gitlab.vdian.net:60022/laicunli/cameraTester.git'
+)
 
 
 class BuildScript:
@@ -732,6 +739,9 @@ def main():
             else:
                 success = builder.build()
         sys.exit(0 if success else 1)
+    except CameraCheckoutError as exc:
+        print(f'摄像头源码获取失败：{exc}', file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("\n\n用户取消打包")
         sys.exit(1)

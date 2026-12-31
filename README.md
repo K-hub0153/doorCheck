@@ -14,7 +14,7 @@
 
 ## 摄像头产测
 
-直接运行 `build.py` 默认从 GitLab 获取 [CameraTester 的 dev_20261211 分支](https://gitlab.vdian.net/laicunli/cameraTester/tree/dev_20261211)，编译 C++ 程序并打包主工具。只有构建机需要 Git 和编译环境。
+直接运行 `build.py` 会编译 [CameraTester 的 dev_20261211 分支](https://gitlab.vdian.net/laicunli/cameraTester/tree/dev_20261211) 并打包主工具。Windows 默认使用本地 Git 仓库，macOS 和 Linux 默认从 GitLab 获取代码。
 
 可在 `build.py` 顶部修改默认配置。
 
@@ -22,8 +22,8 @@
 | --- | --- |
 | `CAMERA_ENABLED` | 默认 `True`，改为 `False` 即可跳过默认摄像头编译 |
 | `CAMERA_BRANCH` | 要编译的分支，默认 `dev_20261211` |
-| `CAMERA_REPO` | 默认使用 GitLab SSH，需要仓库读取权限。离线打包可改为本地 Git 仓库路径 |
-| `CAMERA_LOCAL_DIR` | 默认在 `~/IdeaProjects/cameraTester` 复用已有 Git 对象和 macOS 编译依赖，远端构建仍以 GitLab 上的分支为准 |
+| `CAMERA_REPO` | Windows 默认指向 `CAMERA_LOCAL_DIR`，macOS 和 Linux 默认使用 GitLab SSH |
+| `CAMERA_LOCAL_DIR` | Windows 默认使用 `C:\Users\weidian\cameraTester`。其他平台在 `~/IdeaProjects/cameraTester` 复用已有 Git 对象和 macOS 编译依赖 |
 
 ```bash
 # 激活项目 Python 环境后，直接打包
@@ -41,6 +41,12 @@ python main.py
 ```
 
 命令行指定 `--camera-branch`、`--camera-repo` 或 `--camera-only` 都会启用摄像头编译，并优先使用命令行指定的值。以本机仓库为来源时不会拉取远端更新、切换当前分支或带入未提交的改动。构建日志及摄像头资源目录的 `version.json` 记录分支和实际提交号。指定分支不存在或编译失败时，构建会停止。
+
+Windows 默认构建无需登录 GitLab。可在 PowerShell 中检查本地分支对应的提交。
+
+```powershell
+git -C "C:\Users\weidian\cameraTester" log -1 --oneline refs/heads/dev_20261211
+```
 
 构建需要 CMake 3.20+、C++17 编译器以及带有对应 SDK 和资源的摄像头分支。
 

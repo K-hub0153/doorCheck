@@ -8,18 +8,39 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+class CameraCheckoutError(RuntimeError):
+    """Git has already printed the underlying error to the build console."""
+
+
 def checkout(repo, branch, source, system, local_dir=None):
     subprocess.run(['git', 'check-ref-format', 'refs/heads/' + branch], check=True)
     # The repository contains two large Qt SDKs. Only populate the target SDK.
-    if Path(repo).is_dir():
+    local = Path(repo).is_dir()
+    if local:
+        print(f'使用本地摄像头仓库：{repo}，分支：{branch}', flush=True)
         options = ['--shared']
+    elif Path(repo).is_absolute():
+        raise CameraCheckoutError(f'本地仓库目录不存在：{repo}，请检查 build.py 中的摄像头路径。')
     else:
         options = ['--depth=1']
         if local_dir and (local_dir / '.git').exists():
             # Reuse the local SDK objects, but always resolve the branch on the remote.
             options.extend(['--reference-if-able', local_dir])
-    subprocess.run(['git', 'clone', '--quiet', '--no-checkout', '--single-branch',
-                    '--branch', branch, *options, '--', repo, source], check=True)
+    # Inherit the terminal so Git can prompt or open its configured credential manager.
+    try:
+        subprocess.run(['git', 'clone', '--quiet', '--no-checkout', '--single-branch',
+                        '--branch', branch, *options, '--', repo, source], check=True)
+    except subprocess.CalledProcessError as exc:
+        if local:
+            raise CameraCheckoutError(
+                f'请检查 {repo} 是否为 Git 仓库，并确认本地分支 {branch} 存在。'
+            ) from None
+        hint = f'请检查上方 Git 提示、仓库地址及分支 {branch}（退出码 {exc.returncode}）。'
+        if str(repo).startswith('https://'):
+            hint += '若认证失败，请通过 Git 登录有该仓库读取权限的账号。'
+        elif str(repo).startswith(('ssh://', 'git@')):
+            hint += '若 SSH 认证失败，可将 build.py 的 CAMERA_REPO 改为 HTTPS 克隆地址。'
+        raise CameraCheckoutError(hint + '也可用 --camera-repo 指定本地 Git 仓库。') from None
     # clone --branch also accepts tags. Require an actual branch.
     commit = subprocess.check_output(
         ['git', 'rev-parse', '--verify', 'refs/heads/' + branch], cwd=source, text=True
